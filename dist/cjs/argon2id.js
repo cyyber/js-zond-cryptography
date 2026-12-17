@@ -24,6 +24,7 @@ function isBytes(a) {
 // Shared error-message prefix builder. Only called on throw paths, so assert
 // success paths never pay for the string concatenation.
 const atitle = (title) => (title ? `"${title}" ` : '');
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 /**
  * Asserts something is a non-negative integer.
  * @param n - number to validate
@@ -43,6 +44,26 @@ function anumber(n, title = '') {
     if (!Number.isSafeInteger(n) || n < 0)
         throw new RangeError(atitle(title) + 'expected integer >= 0, got ' + n);
     return n;
+}
+/**
+ * Validates an output length for APIs that allocate their own output.
+ * @param length - Requested number of bytes.
+ * @param title - Argument name used in errors.
+ * @returns The validated length.
+ * @throws If the length is not a number. {@link TypeError}
+ * @throws If the length is invalid or reaches 512 MiB. {@link RangeError}
+ * @example
+ * ```ts
+ * import { _checkOutputLength } from '@noble/hashes/utils.js';
+ * const out = new Uint8Array(_checkOutputLength(32));
+ * ```
+ * @internal
+ */
+function _checkOutputLength(length, title = 'outputLen') {
+    anumber(length, title);
+    if (length >= 2 ** 29)
+        throw new RangeError(atitle(title) + 'expected fewer than 2^29 bytes');
+    return length;
 }
 /**
  * Asserts something is Uint8Array.
@@ -91,24 +112,33 @@ function copyBytes(bytes) {
     // because callers use it at byte-validation boundaries before mutating the detached copy.
     return Uint8Array.from(abytes(bytes));
 }
+// Brand check via the built-in tag: plain, null-prototype, class-instance, cross-realm and Proxy
+// objects all report "[object Object]"; exotic built-ins (Date, Map, RegExp, Error, Promise, boxed
+// primitives, ArrayBuffer, typed arrays, arguments...) report their own tag and are rejected
+// instead of being silently treated as an empty options object.
 const aobject = (value, label) => {
-    if (value === null || typeof value !== 'object' || Array.isArray(value))
-        throw new TypeError((label === 'object' ? '' : `"${label}" `) + 'expected object, got type=' + typeof value);
+    if (value === null ||
+        typeof value !== 'object' ||
+        Array.isArray(value) ||
+        Object.prototype.toString.call(value) !== '[object Object]')
+        throw new TypeError(atitle(label === 'object' ? '' : label) + 'expected object, got type=' + typeof value);
 };
 const aopts = (value, label) => {
     aobject(value, label);
-    const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null)
-        throw new TypeError(`"${label}" expected plain object`);
+    // Prototype does not matter (class instances, null-prototype and cross-realm objects are
+    // fine); known keys are checked one by one in checkOpts() instead.
+    if (ArrayBuffer.isView(value))
+        throw new TypeError(`"${label}" expected object, got ArrayBuffer view`);
     // Object.assign() treats an own "__proto__" source key as a write to the target's legacy
     // prototype setter. Reject it before merging so inherited option values cannot be injected.
-    if (Object.hasOwn(value, '__proto__'))
+    if (hasOwn(value, '__proto__'))
         throw new TypeError(`"${label}.__proto__" is not allowed`);
 };
 /**
  * Asserts a hash instance has not been destroyed or finished.
  * @param instance - hash instance to validate
  * @param checkFinished - whether to reject finalized instances
+ * @throws If `checkFinished` is not a boolean. {@link TypeError}
  * @throws If the hash instance has already been destroyed or finalized. {@link Error}
  * @example
  * Validate that a hash instance is still usable.
@@ -122,6 +152,9 @@ const aopts = (value, label) => {
 function aexists(instance, checkFinished = true) {
     // Runs on every update()/digestInto(); the flags are library-owned booleans, so only their
     // truthiness is checked - re-validating their type per call was pure hot-path overhead.
+    // `checkFinished` is caller-provided, so it must still be a real boolean.
+    if (checkFinished !== true && checkFinished !== false)
+        throw new TypeError('"checkFinished" expected boolean, got type=' + typeof checkFinished);
     if (instance.destroyed)
         throw new Error('hash was destroyed');
     if (checkFinished && instance.finished)
@@ -272,9 +305,6 @@ function nextTick(onReject) {
     const host = globalThis;
     if (typeof host.scheduler?.yield === 'function') {
         const promise = host.scheduler.yield();
-        // Keep the original scheduler rejection; this handler exists only for cleanup.
-        if (onReject)
-            promise.catch(onReject);
         return promise;
     }
     return new Promise((resolve) => host.setTimeout(resolve, 0));
@@ -328,6 +358,9 @@ function kdfInputToBytes(data, errorTitle = '') {
  * @param defaults - base option object
  * @param opts - user overrides
  * @param title - label included in thrown override errors
+ * @param keys - extra option keys the caller reads (besides `defaults` keys). Each must be an own
+ *   property of `opts` if present; values inherited from `Object.prototype` are ignored and other
+ *   inherited values throw.
  * @returns Fresh merged option object with a null prototype.
  * @throws On wrong argument types. {@link TypeError}
  * @example
@@ -336,47 +369,75 @@ function kdfInputToBytes(data, errorTitle = '') {
  * checkOpts({ dkLen: 32 }, { asyncTick: 10 });
  * ```
  */
-function checkOpts(defaults, opts, title = 'opts') {
+function checkOpts(defaults, opts, title = 'opts', keys = []) {
     aopts(defaults, 'defaults');
     if (opts !== undefined)
         aopts(opts, title);
     // Callers read optional fields directly, so omitted values must not fall through to ambient
     // Object.prototype pollution (for example a forged `dkLen` changing SHAKE's default output).
     const merged = Object.assign(Object.create(null), defaults, opts);
+    if (opts === undefined)
+        return merged;
+    // Fast path: a plain / null-prototype object can only inherit from Object.prototype, whose
+    // values Object.assign() already skipped (pollution ignored). Only own non-enumerable keys remain.
+    const proto = Object.getPrototypeOf(opts);
+    if ((proto === Object.prototype || proto === null) &&
+        Object.getOwnPropertyNames(opts).length === Object.keys(opts).length)
+        return merged;
+    for (const k of keys.concat(Object.keys(defaults))) {
+        // Object.assign() only copies own enumerable keys: pick up own non-enumerable ones too.
+        if (hasOwn(opts, k)) {
+            if (!Object.prototype.propertyIsEnumerable.call(opts, k))
+                merged[k] = opts[k];
+        }
+        else if (k in opts) {
+            // Reject inherited option keys unless they come from polluted Object.prototype.
+            for (let p = proto; p !== null; p = Object.getPrototypeOf(p)) {
+                if (!hasOwn(p, k))
+                    continue;
+                if (p === Object.prototype)
+                    break; // pollution: ignore
+                throw new TypeError(`"${k}" option must be an own property`);
+            }
+        }
+    }
     return merged;
 }
-/**
- * Creates a callable hash function from a stateful class constructor.
- * @param hashCons - hash constructor or factory
- * @param info - optional metadata such as DER OID
- * @returns Frozen callable hash wrapper with `.create()`.
- *   Wrapper construction eagerly calls `hashCons(undefined)` once to read
- *   `outputLen` / `blockLen`, so constructor side effects happen at module
- *   init time.
- * @throws On wrong argument types. {@link TypeError}
- * @example
- * Wrap a stateful hash constructor into a callable helper.
- * ```ts
- * import { createHasher } from '@noble/hashes/utils.js';
- * import { sha256 } from '@noble/hashes/sha2.js';
- * const wrapped = createHasher(sha256.create, { oid: sha256.oid });
- * wrapped(new Uint8Array([1]));
- * ```
- */
-function createHasher(hashCons, info = {}) {
-    if (typeof hashCons !== 'function')
-        throw new TypeError('"hashCons" expected function, got type=' + typeof hashCons);
-    info = checkOpts({}, info, 'info');
-    const hashC = (msg, opts) => hashCons(opts)
-        .update(msg)
-        .digest();
+function _initHasher(hashC, hashCons, info) {
     const tmp = hashCons(undefined);
     hashC.outputLen = tmp.outputLen;
     hashC.blockLen = tmp.blockLen;
     hashC.canXOF = tmp.canXOF;
     hashC.create = (opts) => hashCons(opts);
-    Object.assign(hashC, info);
     return Object.freeze(hashC);
+}
+/**
+ * Internal factory for library-owned fixed-output hashes with static metadata and `outputLen`.
+ * Avoids pulling `checkOpts` and `_checkOutputLength` into tree-shaken bundles.
+ * @param hashCons - hash constructor or factory
+ * @param info - library-owned metadata such as DER OID
+ * @returns Frozen callable hash wrapper with `.create()`.
+ * @example
+ * ```ts
+ * import { _createHasher } from '@noble/hashes/utils.js';
+ * import { sha256 } from '@noble/hashes/sha2.js';
+ * const wrapped = _createHasher(sha256.create);
+ * wrapped(new Uint8Array([1]));
+ * ```
+ * @internal
+ */
+function _createHasher(hashCons, info) {
+    const hashC = (msg, opts) => {
+        const h = hashCons(opts);
+        try {
+            return h.update(msg).digest();
+        }
+        catch (error) {
+            h.destroy();
+            throw error;
+        }
+    };
+    return _initHasher(hashC, hashCons);
 }
 
 /**
@@ -392,136 +453,45 @@ function createHasher(hashCons, info = {}) {
  * reuses the later rows shown below. Blake1 expands rounds `10..15` as `SIGMA[i % 10]`, so rows
  * `10..15` intentionally repeat rows `0..5` for the 14-round (256) and 16-round (512) variants.
  */
-// prettier-ignore
-const BSIGMA = /* @__PURE__ */ Uint8Array.from([
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
-    11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
-    7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
-    9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
-    2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
-    12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
-    13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
-    6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
-    10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
-    // Blake1, unused in others
-    11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
-    7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
-    9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
-    2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
-]);
-
-// Split a JS number into u32 halves without a BigInt allocation. Exact only for integers
-// `0 <= n < 2**53`; callers use it on byte / bit counters, which JS length math caps far below
-// that (an ArrayBuffer cannot exceed 2**53 - 1 bytes).
-const fromNumH = (n) => (n / 2 ** 32) | 0;
-const fromNumL = (n) => n >>> 0;
-// High 32-bit half of a 64-bit right rotate, valid for `s` in `1..31`.
-const rotrSH = (h, l, s) => (h >>> s) | (l << (32 - s));
-// Low 32-bit half of a 64-bit right rotate, valid for `s` in `1..31`.
-const rotrSL = (h, l, s) => (h << (32 - s)) | (l >>> s);
-// High 32-bit half of a 64-bit right rotate, valid for `s` in `33..63`; `32` uses `rotr32*`.
-const rotrBH = (h, l, s) => (h << (64 - s)) | (l >>> (s - 32));
-// Low 32-bit half of a 64-bit right rotate, valid for `s` in `33..63`; `32` uses `rotr32*`.
-const rotrBL = (h, l, s) => (h >>> (s - 32)) | (l << (64 - s));
-// High 32-bit half of a 64-bit right rotate for `s === 32`; this is just the swapped low half.
-const rotr32H = (_h, l) => l;
-// Low 32-bit half of a 64-bit right rotate for `s === 32`; this is just the swapped high half.
-const rotr32L = (h, _l) => h;
-// 64-bit left rotates (rotl*) are not defined here: sha3.ts, their only consumer, keeps
-// local copies so V8 inlines them into keccakP.
-// Add two split 64-bit words and return the split `{ h, l }` sum.
-// JS uses 32-bit signed integers for bitwise operations, so we cannot simply shift the carry out
-// of the low sum and instead use division.
-function add(Ah, Al, Bh, Bl) {
-    const l = (Al >>> 0) + (Bl >>> 0);
-    return { h: (Ah + Bh + ((l / 2 ** 32) | 0)) | 0, l: l | 0 };
-}
-// Addition with more than 2 elements
-// Unmasked low-word accumulator for 3-way addition; pass the raw result into `add3H(...)`.
-const add3L = (Al, Bl, Cl) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0);
-// High-word finalize step for 3-way addition; `low` must be the untruncated output of `add3L(...)`.
-const add3H = (low, Ah, Bh, Ch) => (Ah + Bh + Ch + ((low / 2 ** 32) | 0)) | 0;
+const BSIGMA = /* @__PURE__ */ (() => {
+    // 10 unique RFC 7693 / BLAKE rows (160 nibbles); rows 10..15 repeat 0..5.
+    const hex = '0123456789abcdef' +
+        'ea489fd61c02b753' +
+        'b8c052fdae367194' +
+        '7931dcbe265a40f8' +
+        '905724afe1bc683d' +
+        '2c6a0b834d75fe19' +
+        'c51fed4a0763928b' +
+        'db7ec13950f4862a' +
+        '6fe9b308c2d714a5' +
+        'a2847615fb9e3cd0';
+    const t = new Uint8Array(256);
+    for (let i = 0; i < 256; i++)
+        t[i] = parseInt(hex[i % 160], 16);
+    return t;
+})();
 
 /**
  * blake2b (64-bit) & blake2s (8 to 32-bit) hash functions.
- * b could have been faster, but there is no fast u64 in js, so s is 1.5x faster.
+ * BLAKE2s is generally faster in JS because the language has no native u64 arithmetic.
  * @module
  */
-// Same IV words as `SHA512_IV`, but endian-swapped into LE u32 low/high halves
-// for the BLAKE2b u64 helpers below.
-const B2B_IV = /* @__PURE__ */ Uint32Array.from([
+// Option keys read by the BLAKE2 constructors.
+const B2_KEYS = ['dkLen', 'key', 'salt', 'personalization'];
+// Same IV words as `SHA512_IV`, stored as signed Int32Array LE low/high halves for int32 loads.
+const B2B_IV = /* @__PURE__ */ Int32Array.from([
     0xf3bcc908, 0x6a09e667, 0x84caa73b, 0xbb67ae85, 0xfe94f82b, 0x3c6ef372, 0x5f1d36f1, 0xa54ff53a,
     0xade682d1, 0x510e527f, 0x2b3e6c1f, 0x9b05688c, 0xfb41bd6b, 0x1f83d9ab, 0x137e2179, 0x5be0cd19,
 ]);
-// Shared synchronous BLAKE2b work vector as LE u32 low/high halves.
-const BBUF = /* @__PURE__ */ new Uint32Array(32);
-// BLAKE2b G mix split into two half-rounds over LE u32 low/high limbs.
-function G1b(a, b, c, d, msg, x) {
-    // NOTE: V is LE here
-    const Xl = msg[x], Xh = msg[x + 1]; // prettier-ignore
-    let Al = BBUF[2 * a], Ah = BBUF[2 * a + 1]; // prettier-ignore
-    let Bl = BBUF[2 * b], Bh = BBUF[2 * b + 1]; // prettier-ignore
-    let Cl = BBUF[2 * c], Ch = BBUF[2 * c + 1]; // prettier-ignore
-    let Dl = BBUF[2 * d], Dh = BBUF[2 * d + 1]; // prettier-ignore
-    // v[a] = (v[a] + v[b] + x) | 0;
-    const ll = add3L(Al, Bl, Xl);
-    Ah = add3H(ll, Ah, Bh, Xh);
-    Al = ll | 0;
-    // v[d] = rotr(v[d] ^ v[a], 32)
-    let xh = Dh ^ Ah, xl = Dl ^ Al; // prettier-ignore
-    Dh = rotr32H(xh, xl);
-    Dl = rotr32L(xh);
-    // v[c] = (v[c] + v[d]) | 0;
-    ({ h: Ch, l: Cl } = add(Ch, Cl, Dh, Dl));
-    // v[b] = rotr(v[b] ^ v[c], 24)
-    xh = Bh ^ Ch;
-    xl = Bl ^ Cl;
-    Bh = rotrSH(xh, xl, 24);
-    Bl = rotrSL(xh, xl, 24);
-    BBUF[2 * a] = Al;
-    BBUF[2 * a + 1] = Ah;
-    BBUF[2 * b] = Bl;
-    BBUF[2 * b + 1] = Bh;
-    BBUF[2 * c] = Cl;
-    BBUF[2 * c + 1] = Ch;
-    BBUF[2 * d] = Dl;
-    BBUF[2 * d + 1] = Dh;
-}
-// Second half-round of the same LE-limb BLAKE2b G mix; `x` is the message word offset.
-function G2b(a, b, c, d, msg, x) {
-    // NOTE: V is LE here
-    const Xl = msg[x], Xh = msg[x + 1]; // prettier-ignore
-    let Al = BBUF[2 * a], Ah = BBUF[2 * a + 1]; // prettier-ignore
-    let Bl = BBUF[2 * b], Bh = BBUF[2 * b + 1]; // prettier-ignore
-    let Cl = BBUF[2 * c], Ch = BBUF[2 * c + 1]; // prettier-ignore
-    let Dl = BBUF[2 * d], Dh = BBUF[2 * d + 1]; // prettier-ignore
-    // v[a] = (v[a] + v[b] + x) | 0;
-    const ll = add3L(Al, Bl, Xl);
-    Ah = add3H(ll, Ah, Bh, Xh);
-    Al = ll | 0;
-    // v[d] = rotr(v[d] ^ v[a], 16)
-    let xh = Dh ^ Ah, xl = Dl ^ Al; // prettier-ignore
-    Dh = rotrSH(xh, xl, 16);
-    Dl = rotrSL(xh, xl, 16);
-    // v[c] = (v[c] + v[d]) | 0;
-    ({ h: Ch, l: Cl } = add(Ch, Cl, Dh, Dl));
-    // v[b] = rotr(v[b] ^ v[c], 63)
-    xh = Bh ^ Ch;
-    xl = Bl ^ Cl;
-    Bh = rotrBH(xh, xl, 63);
-    Bl = rotrBL(xh, xl, 63);
-    BBUF[2 * a] = Al;
-    BBUF[2 * a + 1] = Ah;
-    BBUF[2 * b] = Bl;
-    BBUF[2 * b + 1] = Bh;
-    BBUF[2 * c] = Cl;
-    BBUF[2 * c + 1] = Ch;
-    BBUF[2 * d] = Dl;
-    BBUF[2 * d + 1] = Dh;
-}
+// Pre-doubled BLAKE2b SIGMA schedule (`2 * BSIGMA[k]`) for direct split-u64 word indexing.
+const BSIGMA2 = /* @__PURE__ */ (() => {
+    const t = new Uint8Array(192);
+    for (let i = 0; i < 192; i++)
+        t[i] = BSIGMA[i] << 1;
+    return t;
+})();
+// byteSwap32 swaps element-wise, so it is equally correct on Int32Array views.
+const swapWordsIfBE = swap32IfBE;
 function checkBlake2Opts(outputLen, opts = {}, keyLen, saltLen, persLen) {
     anumber(keyLen);
     // RFC 7693 §2.1 requires digest length nn in 1..keyLen (keyLen doubles as
@@ -539,8 +509,10 @@ function checkBlake2Opts(outputLen, opts = {}, keyLen, saltLen, persLen) {
 }
 /** Internal base class for BLAKE2. */
 class _BLAKE2 {
+    S;
     buffer;
     buffer32;
+    words;
     finished = false;
     destroyed = false;
     length = 0;
@@ -548,13 +520,14 @@ class _BLAKE2 {
     blockLen;
     outputLen;
     canXOF = false;
-    constructor(blockLen, outputLen) {
+    constructor(blockLen, outputLen, words) {
         anumber(blockLen);
         anumber(outputLen);
         this.blockLen = blockLen;
         this.outputLen = outputLen;
         this.buffer = new Uint8Array(blockLen);
-        this.buffer32 = u32(this.buffer);
+        this.words = words || Uint32Array;
+        this.buffer32 = new this.words(this.buffer.buffer, 0, blockLen >>> 2);
     }
     update(data) {
         aexists(this);
@@ -570,22 +543,22 @@ class _BLAKE2 {
         for (let pos = 0; pos < len;) {
             // If buffer is full and we still have input (don't process last block, same as blake2s)
             if (this.pos === blockLen) {
-                swap32IfBE(buffer32);
+                swapWordsIfBE(buffer32);
                 this.compress(buffer32, 0, false);
-                swap32IfBE(buffer32);
+                swapWordsIfBE(buffer32);
                 this.pos = 0;
             }
             const take = Math.min(blockLen - this.pos, len - pos);
             const dataOffset = offset + pos;
             // Zero-copy only for full, 4-byte-aligned, non-final blocks.
             if (take === blockLen && !(dataOffset % 4) && pos + take < len) {
-                const data32 = new Uint32Array(buf, dataOffset, Math.floor((len - pos) / 4));
-                swap32IfBE(data32);
+                const data32 = new this.words(buf, dataOffset, Math.floor((len - pos) / 4));
+                swapWordsIfBE(data32);
                 for (let pos32 = 0; pos + blockLen < len; pos32 += buffer32.length, pos += blockLen) {
                     this.length += blockLen;
                     this.compress(data32, pos32, false);
                 }
-                swap32IfBE(data32);
+                swapWordsIfBE(data32);
                 continue;
             }
             // When the whole input is buffered in one go (common for short messages), passing `data`
@@ -607,9 +580,9 @@ class _BLAKE2 {
         this.finished = true;
         // Padding
         this.buffer.fill(0, pos);
-        swap32IfBE(buffer32);
+        swapWordsIfBE(buffer32);
         this.compress(buffer32, 0, true);
-        swap32IfBE(buffer32);
+        swapWordsIfBE(buffer32);
         const state = this.get();
         // digest() passes our own `buffer` as `out`; reuse its cached u32 view instead of allocating.
         const out32 = out === this.buffer ? buffer32 : u32(out);
@@ -636,7 +609,8 @@ class _BLAKE2 {
         const { buffer, length, finished, destroyed, outputLen, pos } = this;
         // Recreate only `dkLen`; key/salt/personalization are already absorbed into the copied state.
         to ||= new this.constructor({ dkLen: outputLen });
-        to.set(...this.get());
+        if (this.S)
+            to.S.set(this.S);
         // Last-block-aware lazy compression keeps the pending block live even when full.
         to.buffer.set(buffer);
         to.destroyed = destroyed;
@@ -654,26 +628,11 @@ class _BLAKE2 {
 /** Internal blake2b hash class with state stored as LE u32 low/high halves. */
 class _BLAKE2b extends _BLAKE2 {
     // Same IV words as SHA-512 / BLAKE2b, encoded as LE u32 low/high halves.
-    v0l = B2B_IV[0] | 0;
-    v0h = B2B_IV[1] | 0;
-    v1l = B2B_IV[2] | 0;
-    v1h = B2B_IV[3] | 0;
-    v2l = B2B_IV[4] | 0;
-    v2h = B2B_IV[5] | 0;
-    v3l = B2B_IV[6] | 0;
-    v3h = B2B_IV[7] | 0;
-    v4l = B2B_IV[8] | 0;
-    v4h = B2B_IV[9] | 0;
-    v5l = B2B_IV[10] | 0;
-    v5h = B2B_IV[11] | 0;
-    v6l = B2B_IV[12] | 0;
-    v6h = B2B_IV[13] | 0;
-    v7l = B2B_IV[14] | 0;
-    v7h = B2B_IV[15] | 0;
+    S = B2B_IV.slice();
     constructor(opts = {}) {
-        opts = checkOpts({}, opts);
+        opts = checkOpts({}, opts, 'opts', B2_KEYS);
         const olen = opts.dkLen === undefined ? 64 : opts.dkLen;
-        super(128, olen);
+        super(128, olen, Int32Array);
         checkBlake2Opts(olen, opts, 64, 16, 16);
         let { key, personalization, salt } = opts;
         let keyLength = 0;
@@ -681,26 +640,21 @@ class _BLAKE2b extends _BLAKE2 {
             abytes(key, undefined, 'key');
             keyLength = key.length;
         }
+        const H = this.S;
         // RFC 7693 §2.5: xor `p[0] = 0x0101kknn` into the low 32 bits of `h[0]`;
         // the high 32 bits stay at `IV[0]`.
-        this.v0l ^= this.outputLen | (keyLength << 8) | (0x01 << 16) | (0x01 << 24);
+        H[0] ^= this.outputLen | (keyLength << 8) | (0x01 << 16) | (0x01 << 24);
         if (salt !== undefined) {
-            abytes(salt, undefined, 'salt');
             // Copy: u32() would throw on views with byteOffset not divisible by 4.
             const slt = u32(copyBytes(salt));
-            this.v4l ^= swap8IfBE(slt[0]);
-            this.v4h ^= swap8IfBE(slt[1]);
-            this.v5l ^= swap8IfBE(slt[2]);
-            this.v5h ^= swap8IfBE(slt[3]);
+            for (let i = 0; i < 4; i++)
+                H[8 + i] ^= swap8IfBE(slt[i]);
         }
         if (personalization !== undefined) {
-            abytes(personalization, undefined, 'personalization');
             // Copy: u32() would throw on views with byteOffset not divisible by 4.
             const pers = u32(copyBytes(personalization));
-            this.v6l ^= swap8IfBE(pers[0]);
-            this.v6h ^= swap8IfBE(pers[1]);
-            this.v7l ^= swap8IfBE(pers[2]);
-            this.v7h ^= swap8IfBE(pers[3]);
+            for (let i = 0; i < 4; i++)
+                H[12 + i] ^= swap8IfBE(pers[i]);
         }
         if (key !== undefined) {
             // Pad to blockLen and update
@@ -711,112 +665,333 @@ class _BLAKE2b extends _BLAKE2 {
             clean(tmp);
         }
     }
-    // prettier-ignore
     get() {
-        let { v0l, v0h, v1l, v1h, v2l, v2h, v3l, v3h, v4l, v4h, v5l, v5h, v6l, v6h, v7l, v7h } = this;
-        return [v0l, v0h, v1l, v1h, v2l, v2h, v3l, v3h, v4l, v4h, v5l, v5h, v6l, v6h, v7l, v7h];
+        return this.S;
     }
+    // BEGIN generated BLAKE2b compression
+    // Generated by test/misc/unrolled-blake2.js from RFC 7693 SIGMA. Do not edit by hand.
+    // Work vector in 32 scalar locals, one round body looped twelve times with pure int32
+    // unsigned-compare carries and pre-doubled BSIGMA2 (avoids float64 carries and divisions).
     // prettier-ignore
-    set(v0l, v0h, v1l, v1h, v2l, v2h, v3l, v3h, v4l, v4h, v5l, v5h, v6l, v6h, v7l, v7h) {
-        this.v0l = v0l | 0;
-        this.v0h = v0h | 0;
-        this.v1l = v1l | 0;
-        this.v1h = v1h | 0;
-        this.v2l = v2l | 0;
-        this.v2h = v2h | 0;
-        this.v3l = v3l | 0;
-        this.v3h = v3h | 0;
-        this.v4l = v4l | 0;
-        this.v4h = v4h | 0;
-        this.v5l = v5l | 0;
-        this.v5h = v5h | 0;
-        this.v6l = v6l | 0;
-        this.v6h = v6h | 0;
-        this.v7l = v7l | 0;
-        this.v7h = v7h | 0;
-    }
     compress(msg, offset, isLast) {
-        // First half from state. Direct writes: get() would allocate an array +
-        // closure per block.
-        // prettier-ignore
-        const { v0l, v0h, v1l, v1h, v2l, v2h, v3l, v3h, v4l, v4h, v5l, v5h, v6l, v6h, v7l, v7h } = this;
-        // prettier-ignore
-        {
-            BBUF[0] = v0l;
-            BBUF[1] = v0h;
-            BBUF[2] = v1l;
-            BBUF[3] = v1h;
-            BBUF[4] = v2l;
-            BBUF[5] = v2h;
-            BBUF[6] = v3l;
-            BBUF[7] = v3h;
-            BBUF[8] = v4l;
-            BBUF[9] = v4h;
-            BBUF[10] = v5l;
-            BBUF[11] = v5h;
-            BBUF[12] = v6l;
-            BBUF[13] = v6h;
-            BBUF[14] = v7l;
-            BBUF[15] = v7h;
+        const length = this.length, H = this.S;
+        let v0l = H[0], v0h = H[1];
+        let v1l = H[2], v1h = H[3];
+        let v2l = H[4], v2h = H[5];
+        let v3l = H[6], v3h = H[7];
+        let v4l = H[8], v4h = H[9];
+        let v5l = H[10], v5h = H[11];
+        let v6l = H[12], v6h = H[13];
+        let v7l = H[14], v7h = H[15];
+        let v8l = B2B_IV[0], v8h = B2B_IV[1];
+        let v9l = B2B_IV[2], v9h = B2B_IV[3];
+        let v10l = B2B_IV[4], v10h = B2B_IV[5];
+        let v11l = B2B_IV[6], v11h = B2B_IV[7];
+        let v12l = B2B_IV[8] ^ (length | 0), v12h = B2B_IV[9] ^ ((length / 4294967296) | 0);
+        let v13l = B2B_IV[10], v13h = B2B_IV[11];
+        let v14l = isLast ? ~B2B_IV[12] : B2B_IV[12], v14h = isLast ? ~B2B_IV[13] : B2B_IV[13];
+        let v15l = B2B_IV[14], v15h = B2B_IV[15];
+        let xh = 0, xl = 0, m = 0;
+        const S = BSIGMA2;
+        for (let j = 0; j < 192; j += 16) {
+            m = S[j];
+            xl = (v0l + v4l) | 0;
+            xh = +((xl >>> 0) < (v0l >>> 0));
+            v0l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v0l >>> 0) < (xl >>> 0))) | 0;
+            v0h = (((((v0h + v4h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v12h ^ v0h;
+            xl = v12l ^ v0l;
+            v12h = xl;
+            v12l = xh;
+            xl = (v8l + v12l) | 0;
+            v8h = (((v8h + v12h) | 0) + +((xl >>> 0) < (v8l >>> 0))) | 0;
+            v8l = xl;
+            xh = v4h ^ v8h;
+            xl = v4l ^ v8l;
+            v4h = (xh >>> 24) | (xl << 8);
+            v4l = (xh << 8) | (xl >>> 24);
+            m = S[j + 1];
+            xl = (v0l + v4l) | 0;
+            xh = +((xl >>> 0) < (v0l >>> 0));
+            v0l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v0l >>> 0) < (xl >>> 0))) | 0;
+            v0h = (((((v0h + v4h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v12h ^ v0h;
+            xl = v12l ^ v0l;
+            v12h = (xh >>> 16) | (xl << 16);
+            v12l = (xh << 16) | (xl >>> 16);
+            xl = (v8l + v12l) | 0;
+            v8h = (((v8h + v12h) | 0) + +((xl >>> 0) < (v8l >>> 0))) | 0;
+            v8l = xl;
+            xh = v4h ^ v8h;
+            xl = v4l ^ v8l;
+            v4h = (xh << 1) | (xl >>> 31);
+            v4l = (xh >>> 31) | (xl << 1);
+            m = S[j + 2];
+            xl = (v1l + v5l) | 0;
+            xh = +((xl >>> 0) < (v1l >>> 0));
+            v1l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v1l >>> 0) < (xl >>> 0))) | 0;
+            v1h = (((((v1h + v5h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v13h ^ v1h;
+            xl = v13l ^ v1l;
+            v13h = xl;
+            v13l = xh;
+            xl = (v9l + v13l) | 0;
+            v9h = (((v9h + v13h) | 0) + +((xl >>> 0) < (v9l >>> 0))) | 0;
+            v9l = xl;
+            xh = v5h ^ v9h;
+            xl = v5l ^ v9l;
+            v5h = (xh >>> 24) | (xl << 8);
+            v5l = (xh << 8) | (xl >>> 24);
+            m = S[j + 3];
+            xl = (v1l + v5l) | 0;
+            xh = +((xl >>> 0) < (v1l >>> 0));
+            v1l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v1l >>> 0) < (xl >>> 0))) | 0;
+            v1h = (((((v1h + v5h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v13h ^ v1h;
+            xl = v13l ^ v1l;
+            v13h = (xh >>> 16) | (xl << 16);
+            v13l = (xh << 16) | (xl >>> 16);
+            xl = (v9l + v13l) | 0;
+            v9h = (((v9h + v13h) | 0) + +((xl >>> 0) < (v9l >>> 0))) | 0;
+            v9l = xl;
+            xh = v5h ^ v9h;
+            xl = v5l ^ v9l;
+            v5h = (xh << 1) | (xl >>> 31);
+            v5l = (xh >>> 31) | (xl << 1);
+            m = S[j + 4];
+            xl = (v2l + v6l) | 0;
+            xh = +((xl >>> 0) < (v2l >>> 0));
+            v2l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v2l >>> 0) < (xl >>> 0))) | 0;
+            v2h = (((((v2h + v6h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v14h ^ v2h;
+            xl = v14l ^ v2l;
+            v14h = xl;
+            v14l = xh;
+            xl = (v10l + v14l) | 0;
+            v10h = (((v10h + v14h) | 0) + +((xl >>> 0) < (v10l >>> 0))) | 0;
+            v10l = xl;
+            xh = v6h ^ v10h;
+            xl = v6l ^ v10l;
+            v6h = (xh >>> 24) | (xl << 8);
+            v6l = (xh << 8) | (xl >>> 24);
+            m = S[j + 5];
+            xl = (v2l + v6l) | 0;
+            xh = +((xl >>> 0) < (v2l >>> 0));
+            v2l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v2l >>> 0) < (xl >>> 0))) | 0;
+            v2h = (((((v2h + v6h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v14h ^ v2h;
+            xl = v14l ^ v2l;
+            v14h = (xh >>> 16) | (xl << 16);
+            v14l = (xh << 16) | (xl >>> 16);
+            xl = (v10l + v14l) | 0;
+            v10h = (((v10h + v14h) | 0) + +((xl >>> 0) < (v10l >>> 0))) | 0;
+            v10l = xl;
+            xh = v6h ^ v10h;
+            xl = v6l ^ v10l;
+            v6h = (xh << 1) | (xl >>> 31);
+            v6l = (xh >>> 31) | (xl << 1);
+            m = S[j + 6];
+            xl = (v3l + v7l) | 0;
+            xh = +((xl >>> 0) < (v3l >>> 0));
+            v3l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v3l >>> 0) < (xl >>> 0))) | 0;
+            v3h = (((((v3h + v7h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v15h ^ v3h;
+            xl = v15l ^ v3l;
+            v15h = xl;
+            v15l = xh;
+            xl = (v11l + v15l) | 0;
+            v11h = (((v11h + v15h) | 0) + +((xl >>> 0) < (v11l >>> 0))) | 0;
+            v11l = xl;
+            xh = v7h ^ v11h;
+            xl = v7l ^ v11l;
+            v7h = (xh >>> 24) | (xl << 8);
+            v7l = (xh << 8) | (xl >>> 24);
+            m = S[j + 7];
+            xl = (v3l + v7l) | 0;
+            xh = +((xl >>> 0) < (v3l >>> 0));
+            v3l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v3l >>> 0) < (xl >>> 0))) | 0;
+            v3h = (((((v3h + v7h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v15h ^ v3h;
+            xl = v15l ^ v3l;
+            v15h = (xh >>> 16) | (xl << 16);
+            v15l = (xh << 16) | (xl >>> 16);
+            xl = (v11l + v15l) | 0;
+            v11h = (((v11h + v15h) | 0) + +((xl >>> 0) < (v11l >>> 0))) | 0;
+            v11l = xl;
+            xh = v7h ^ v11h;
+            xl = v7l ^ v11l;
+            v7h = (xh << 1) | (xl >>> 31);
+            v7l = (xh >>> 31) | (xl << 1);
+            m = S[j + 8];
+            xl = (v0l + v5l) | 0;
+            xh = +((xl >>> 0) < (v0l >>> 0));
+            v0l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v0l >>> 0) < (xl >>> 0))) | 0;
+            v0h = (((((v0h + v5h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v15h ^ v0h;
+            xl = v15l ^ v0l;
+            v15h = xl;
+            v15l = xh;
+            xl = (v10l + v15l) | 0;
+            v10h = (((v10h + v15h) | 0) + +((xl >>> 0) < (v10l >>> 0))) | 0;
+            v10l = xl;
+            xh = v5h ^ v10h;
+            xl = v5l ^ v10l;
+            v5h = (xh >>> 24) | (xl << 8);
+            v5l = (xh << 8) | (xl >>> 24);
+            m = S[j + 9];
+            xl = (v0l + v5l) | 0;
+            xh = +((xl >>> 0) < (v0l >>> 0));
+            v0l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v0l >>> 0) < (xl >>> 0))) | 0;
+            v0h = (((((v0h + v5h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v15h ^ v0h;
+            xl = v15l ^ v0l;
+            v15h = (xh >>> 16) | (xl << 16);
+            v15l = (xh << 16) | (xl >>> 16);
+            xl = (v10l + v15l) | 0;
+            v10h = (((v10h + v15h) | 0) + +((xl >>> 0) < (v10l >>> 0))) | 0;
+            v10l = xl;
+            xh = v5h ^ v10h;
+            xl = v5l ^ v10l;
+            v5h = (xh << 1) | (xl >>> 31);
+            v5l = (xh >>> 31) | (xl << 1);
+            m = S[j + 10];
+            xl = (v1l + v6l) | 0;
+            xh = +((xl >>> 0) < (v1l >>> 0));
+            v1l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v1l >>> 0) < (xl >>> 0))) | 0;
+            v1h = (((((v1h + v6h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v12h ^ v1h;
+            xl = v12l ^ v1l;
+            v12h = xl;
+            v12l = xh;
+            xl = (v11l + v12l) | 0;
+            v11h = (((v11h + v12h) | 0) + +((xl >>> 0) < (v11l >>> 0))) | 0;
+            v11l = xl;
+            xh = v6h ^ v11h;
+            xl = v6l ^ v11l;
+            v6h = (xh >>> 24) | (xl << 8);
+            v6l = (xh << 8) | (xl >>> 24);
+            m = S[j + 11];
+            xl = (v1l + v6l) | 0;
+            xh = +((xl >>> 0) < (v1l >>> 0));
+            v1l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v1l >>> 0) < (xl >>> 0))) | 0;
+            v1h = (((((v1h + v6h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v12h ^ v1h;
+            xl = v12l ^ v1l;
+            v12h = (xh >>> 16) | (xl << 16);
+            v12l = (xh << 16) | (xl >>> 16);
+            xl = (v11l + v12l) | 0;
+            v11h = (((v11h + v12h) | 0) + +((xl >>> 0) < (v11l >>> 0))) | 0;
+            v11l = xl;
+            xh = v6h ^ v11h;
+            xl = v6l ^ v11l;
+            v6h = (xh << 1) | (xl >>> 31);
+            v6l = (xh >>> 31) | (xl << 1);
+            m = S[j + 12];
+            xl = (v2l + v7l) | 0;
+            xh = +((xl >>> 0) < (v2l >>> 0));
+            v2l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v2l >>> 0) < (xl >>> 0))) | 0;
+            v2h = (((((v2h + v7h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v13h ^ v2h;
+            xl = v13l ^ v2l;
+            v13h = xl;
+            v13l = xh;
+            xl = (v8l + v13l) | 0;
+            v8h = (((v8h + v13h) | 0) + +((xl >>> 0) < (v8l >>> 0))) | 0;
+            v8l = xl;
+            xh = v7h ^ v8h;
+            xl = v7l ^ v8l;
+            v7h = (xh >>> 24) | (xl << 8);
+            v7l = (xh << 8) | (xl >>> 24);
+            m = S[j + 13];
+            xl = (v2l + v7l) | 0;
+            xh = +((xl >>> 0) < (v2l >>> 0));
+            v2l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v2l >>> 0) < (xl >>> 0))) | 0;
+            v2h = (((((v2h + v7h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v13h ^ v2h;
+            xl = v13l ^ v2l;
+            v13h = (xh >>> 16) | (xl << 16);
+            v13l = (xh << 16) | (xl >>> 16);
+            xl = (v8l + v13l) | 0;
+            v8h = (((v8h + v13h) | 0) + +((xl >>> 0) < (v8l >>> 0))) | 0;
+            v8l = xl;
+            xh = v7h ^ v8h;
+            xl = v7l ^ v8l;
+            v7h = (xh << 1) | (xl >>> 31);
+            v7l = (xh >>> 31) | (xl << 1);
+            m = S[j + 14];
+            xl = (v3l + v4l) | 0;
+            xh = +((xl >>> 0) < (v3l >>> 0));
+            v3l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v3l >>> 0) < (xl >>> 0))) | 0;
+            v3h = (((((v3h + v4h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v14h ^ v3h;
+            xl = v14l ^ v3l;
+            v14h = xl;
+            v14l = xh;
+            xl = (v9l + v14l) | 0;
+            v9h = (((v9h + v14h) | 0) + +((xl >>> 0) < (v9l >>> 0))) | 0;
+            v9l = xl;
+            xh = v4h ^ v9h;
+            xl = v4l ^ v9l;
+            v4h = (xh >>> 24) | (xl << 8);
+            v4l = (xh << 8) | (xl >>> 24);
+            m = S[j + 15];
+            xl = (v3l + v4l) | 0;
+            xh = +((xl >>> 0) < (v3l >>> 0));
+            v3l = (xl + msg[offset + m]) | 0;
+            xh = (xh + +((v3l >>> 0) < (xl >>> 0))) | 0;
+            v3h = (((((v3h + v4h) | 0) + msg[offset + m + 1]) | 0) + xh) | 0;
+            xh = v14h ^ v3h;
+            xl = v14l ^ v3l;
+            v14h = (xh >>> 16) | (xl << 16);
+            v14l = (xh << 16) | (xl >>> 16);
+            xl = (v9l + v14l) | 0;
+            v9h = (((v9h + v14h) | 0) + +((xl >>> 0) < (v9l >>> 0))) | 0;
+            v9l = xl;
+            xh = v4h ^ v9h;
+            xl = v4l ^ v9l;
+            v4h = (xh << 1) | (xl >>> 31);
+            v4l = (xh >>> 31) | (xl << 1);
         }
-        BBUF.set(B2B_IV, 16); // Second half from IV.
-        const l = fromNumL(this.length);
-        const h = fromNumH(this.length);
-        BBUF[24] = B2B_IV[8] ^ l; // Low word of the offset.
-        BBUF[25] = B2B_IV[9] ^ h; // High word.
-        // Invert all bits for last block
-        if (isLast) {
-            BBUF[28] = ~BBUF[28];
-            BBUF[29] = ~BBUF[29];
-        }
-        let j = 0;
-        const s = BSIGMA;
-        // SIGMA selects 64-bit message words; multiply by 2 because `msg` stores
-        // each word as [low32, high32].
-        for (let i = 0; i < 12; i++) {
-            G1b(0, 4, 8, 12, msg, offset + 2 * s[j++]);
-            G2b(0, 4, 8, 12, msg, offset + 2 * s[j++]);
-            G1b(1, 5, 9, 13, msg, offset + 2 * s[j++]);
-            G2b(1, 5, 9, 13, msg, offset + 2 * s[j++]);
-            G1b(2, 6, 10, 14, msg, offset + 2 * s[j++]);
-            G2b(2, 6, 10, 14, msg, offset + 2 * s[j++]);
-            G1b(3, 7, 11, 15, msg, offset + 2 * s[j++]);
-            G2b(3, 7, 11, 15, msg, offset + 2 * s[j++]);
-            G1b(0, 5, 10, 15, msg, offset + 2 * s[j++]);
-            G2b(0, 5, 10, 15, msg, offset + 2 * s[j++]);
-            G1b(1, 6, 11, 12, msg, offset + 2 * s[j++]);
-            G2b(1, 6, 11, 12, msg, offset + 2 * s[j++]);
-            G1b(2, 7, 8, 13, msg, offset + 2 * s[j++]);
-            G2b(2, 7, 8, 13, msg, offset + 2 * s[j++]);
-            G1b(3, 4, 9, 14, msg, offset + 2 * s[j++]);
-            G2b(3, 4, 9, 14, msg, offset + 2 * s[j++]);
-        }
-        this.v0l ^= BBUF[0] ^ BBUF[16];
-        this.v0h ^= BBUF[1] ^ BBUF[17];
-        this.v1l ^= BBUF[2] ^ BBUF[18];
-        this.v1h ^= BBUF[3] ^ BBUF[19];
-        this.v2l ^= BBUF[4] ^ BBUF[20];
-        this.v2h ^= BBUF[5] ^ BBUF[21];
-        this.v3l ^= BBUF[6] ^ BBUF[22];
-        this.v3h ^= BBUF[7] ^ BBUF[23];
-        this.v4l ^= BBUF[8] ^ BBUF[24];
-        this.v4h ^= BBUF[9] ^ BBUF[25];
-        this.v5l ^= BBUF[10] ^ BBUF[26];
-        this.v5h ^= BBUF[11] ^ BBUF[27];
-        this.v6l ^= BBUF[12] ^ BBUF[28];
-        this.v6h ^= BBUF[13] ^ BBUF[29];
-        this.v7l ^= BBUF[14] ^ BBUF[30];
-        this.v7h ^= BBUF[15] ^ BBUF[31];
-        clean(BBUF);
+        H[0] ^= v0l ^ v8l;
+        H[1] ^= v0h ^ v8h;
+        H[2] ^= v1l ^ v9l;
+        H[3] ^= v1h ^ v9h;
+        H[4] ^= v2l ^ v10l;
+        H[5] ^= v2h ^ v10h;
+        H[6] ^= v3l ^ v11l;
+        H[7] ^= v3h ^ v11h;
+        H[8] ^= v4l ^ v12l;
+        H[9] ^= v4h ^ v12h;
+        H[10] ^= v5l ^ v13l;
+        H[11] ^= v5h ^ v13h;
+        H[12] ^= v6l ^ v14l;
+        H[13] ^= v6h ^ v14h;
+        H[14] ^= v7l ^ v15l;
+        H[15] ^= v7h ^ v15h;
     }
+    // END generated BLAKE2b compression
     destroy() {
         this.destroyed = true;
-        clean(this.buffer32);
-        this.set(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        clean(this.buffer32, this.S);
     }
 }
 /**
- * Blake2b hash function. 64-bit. 1.5x slower than blake2s in JS.
+ * Blake2b hash function. 64-bit.
  * @param msg - message that would be hashed
  * @param opts - Optional output, MAC, salt, and personalization settings.
  *   `dkLen` must be 1..64 bytes; `salt` and `personalization`, if present,
@@ -838,16 +1013,16 @@ class _BLAKE2b extends _BLAKE2 {
  * });
  * ```
  */
-const blake2b = /* @__PURE__ */ createHasher((opts) => new _BLAKE2b(opts));
+const blake2b = /* @__PURE__ */ _createHasher((opts) => new _BLAKE2b(opts));
 
 /**
  * Argon2 KDF from RFC 9106. Can be used to create a key from password and salt.
- * We suggest to use Scrypt. JS Argon is 2-10x slower than native code because of 64-bitness:
- * * argon uses uint64, but JS doesn't have fast uint64array
- * * uint64 multiplication is 1/3 of time
- * * `P` function would be very nice with u64, because most of value will be in registers,
- *   hovewer with u32 it will require 32 registers, which is too much.
- * * JS arrays do slow bound checks, so reading from `A2_BUF` slows it down
+ * We suggest to use Scrypt. JS Argon is 3-4x slower than native code because of 64-bitness:
+ * * argon uses uint64, but JS doesn't have fast uint64array: each u64 lives as two u32 halves
+ * * u64 multiply-high is emulated; the exact high half is recovered from a f64 product (see `P`)
+ * * the permutation `P` keeps its whole 16-word state in 32 u32 locals per register group,
+ *   with the four independent G chains interleaved so the CPU can overlap their latency chains;
+ *   one half-round of code runs twice, with the diagonal step reached by renaming locals
  * @module
  */
 // RFC 9106 §3.1 type `y`: 0 = Argon2d, 1 = Argon2i, 2 = Argon2id. The numeric values are the
@@ -862,113 +1037,288 @@ const abytesOrZero = (buf, errorTitle = '') => {
         return Uint8Array.of();
     return kdfInputToBytes(buf, errorTitle);
 };
-// Temporary block buffer.
-// 1024-byte block: 256 u32 = 128 interleaved low/high halves = RFC's
-// 8x8 matrix of 16-byte registers.
-const A2_BUF = new Uint32Array(256);
-// Quarter-round over 64-bit word indices into `A2_BUF`; each index maps to adjacent low/high u32s.
-// Each BlaMka step `X = X + Y + 2 * trunc(X) * trunc(Y)` (trunc = low 32 bits) starts
-// with an exact low product from `Math.imul`. The rounded double product is within 1024 of the
-// exact u64 product; subtracting that exact low half and rounding to the nearest multiple of
-// 2^32 therefore recovers the exact high half. RFC 9106 Figure 19 GB then rotates by 32, 24,
-// 16, and 63 bits after each XOR.
-function G(a, b, c, d) {
-    let Al = A2_BUF[2 * a], Ah = A2_BUF[2 * a + 1]; // prettier-ignore
-    let Bl = A2_BUF[2 * b], Bh = A2_BUF[2 * b + 1]; // prettier-ignore
-    let Cl = A2_BUF[2 * c], Ch = A2_BUF[2 * c + 1]; // prettier-ignore
-    let Dl = A2_BUF[2 * d], Dh = A2_BUF[2 * d + 1]; // prettier-ignore
-    let ml = 0, mh = 0, rl = 0, xh = 0, xl = 0; // prettier-ignore
-    // A = blamka(A, B); D = rotr64(D ^ A, 32)
-    ml = Math.imul(Al, Bl);
-    mh = (((Al >>> 0) * (Bl >>> 0) - (ml >>> 0)) / 0x100000000 + 0.5) | 0; // prettier-ignore
-    rl = (Al >>> 0) + (Bl >>> 0) + ((ml << 1) >>> 0);
-    Ah = (Ah + Bh + ((mh << 1) | (ml >>> 31)) + ((rl / 0x100000000) | 0)) | 0;
-    Al = rl | 0; // prettier-ignore
-    xh = Dh ^ Ah;
-    xl = Dl ^ Al; // prettier-ignore
-    Dh = xl;
-    Dl = xh; // prettier-ignore
-    // C = blamka(C, D); B = rotr64(B ^ C, 24)
-    ml = Math.imul(Cl, Dl);
-    mh = (((Cl >>> 0) * (Dl >>> 0) - (ml >>> 0)) / 0x100000000 + 0.5) | 0; // prettier-ignore
-    rl = (Cl >>> 0) + (Dl >>> 0) + ((ml << 1) >>> 0);
-    Ch = (Ch + Dh + ((mh << 1) | (ml >>> 31)) + ((rl / 0x100000000) | 0)) | 0;
-    Cl = rl | 0; // prettier-ignore
-    xh = Bh ^ Ch;
-    xl = Bl ^ Cl; // prettier-ignore
-    Bh = (xh >>> 24) | (xl << 8);
-    Bl = (xh << 8) | (xl >>> 24); // prettier-ignore
-    // A = blamka(A, B); D = rotr64(D ^ A, 16)
-    ml = Math.imul(Al, Bl);
-    mh = (((Al >>> 0) * (Bl >>> 0) - (ml >>> 0)) / 0x100000000 + 0.5) | 0; // prettier-ignore
-    rl = (Al >>> 0) + (Bl >>> 0) + ((ml << 1) >>> 0);
-    Ah = (Ah + Bh + ((mh << 1) | (ml >>> 31)) + ((rl / 0x100000000) | 0)) | 0;
-    Al = rl | 0; // prettier-ignore
-    xh = Dh ^ Ah;
-    xl = Dl ^ Al; // prettier-ignore
-    Dh = (xh >>> 16) | (xl << 16);
-    Dl = (xh << 16) | (xl >>> 16); // prettier-ignore
-    // C = blamka(C, D); B = rotr64(B ^ C, 63)
-    ml = Math.imul(Cl, Dl);
-    mh = (((Cl >>> 0) * (Dl >>> 0) - (ml >>> 0)) / 0x100000000 + 0.5) | 0; // prettier-ignore
-    rl = (Cl >>> 0) + (Dl >>> 0) + ((ml << 1) >>> 0);
-    Ch = (Ch + Dh + ((mh << 1) | (ml >>> 31)) + ((rl / 0x100000000) | 0)) | 0;
-    Cl = rl | 0; // prettier-ignore
-    xh = Bh ^ Ch;
-    xl = Bl ^ Cl; // prettier-ignore
-    Bh = (xh << 1) | (xl >>> 31);
-    Bl = (xh >>> 31) | (xl << 1); // prettier-ignore
-    ((A2_BUF[2 * a] = Al), (A2_BUF[2 * a + 1] = Ah));
-    ((A2_BUF[2 * b] = Bl), (A2_BUF[2 * b + 1] = Bh));
-    ((A2_BUF[2 * c] = Cl), (A2_BUF[2 * c + 1] = Ch));
-    ((A2_BUF[2 * d] = Dl), (A2_BUF[2 * d + 1] = Dh));
-}
-// Argon2 permutation over 16 register indices into `A2_BUF`, not the register values themselves.
-// RFC 9106 Figure 17: these arguments are the 16 `v0..v15` 64-bit word
-// indices inside eight 16-byte inputs, not copied word values.
+// Scratch buffer holding three 1 KiB blocks: `[R(0..255), Q^T(256..511), Z(512..767)]`.
+// Each block is 256 i32 = 128 interleaved low/high halves = RFC's 8x8 matrix of 16-byte registers.
+// Only live inside a single synchronous `block()` call; wiped in `finally` and before any callback
+// or `nextTick()` yield so concurrent async runs and aborted tasks never share or leak state.
+const A2_BUF = /* @__PURE__ */ new Int32Array(768);
+// Permutation P from RFC 9106 §3.6 over 8 16-byte registers (16 u64 words, each a pair of
+// adjacent low/high i32s). The whole state is loaded into 32 i32 locals up front and stored
+// once at the end, instead of paying per-quarter-round memory traffic.
+//
+// `P(s, d)` reads a contiguous 32-word row at `A2_BUF[s..s+31]` and writes its output transposed
+// into column `d` (`A2_BUF[d + 32j + {0..3}]`). Running `P` on the 8 rows of R into `Q^T` and
+// then on the 8 rows of `Q^T` into Z performs both row and column passes with one branchless
+// function and leaves Z back in row-major order for sequential reads/writes on memory `B`.
+//
+// Each BlaMka step `A = A + B + 2 * trunc(A) * trunc(B)` (trunc = low 32 bits) computes the exact
+// low word `rl` in int32, then recovers the exact high word (including the low-sum carry) in one
+// float64 expression using `2ab + a + b = 2(a + 0.5)(b + 0.5) - 0.5` and `(rl ^ -2^31) =
+// (rl >>> 0) - 2^31` (exact powers of two `2^-31` and `2^-32` avoid float64 division and bundler
+// `var` lowering). RFC 9106 Figure 19 GB then rotates by 32, 24, 16, and 63 bits after each XOR.
+//
+// RFC 9106 Figure 18 runs G(0,4,8,12)..G(3,7,11,15), then G(0,5,10,15)..G(3,4,9,14). Only the
+// column half is emitted, with four interleaved chains; a two-iteration loop rotates rows 1..3
+// left by 1..3 slots between halves so the same code computes the diagonals, and the transposed
+// stores undo that single rotation directly.
+// BEGIN generated Argon2 permutation
+// Generated by test/misc/unrolled-argon2.js. Do not edit by hand.
 // prettier-ignore
-function P(v00, v01, v02, v03, v04, v05, v06, v07, v08, v09, v10, v11, v12, v13, v14, v15) {
-    // RFC 9106 Figure 18: first apply GB across rows, then across columns of the 8x8 register matrix.
-    G(v00, v04, v08, v12);
-    G(v01, v05, v09, v13);
-    G(v02, v06, v10, v14);
-    G(v03, v07, v11, v15);
-    G(v00, v05, v10, v15);
-    G(v01, v06, v11, v12);
-    G(v02, v07, v08, v13);
-    G(v03, v04, v09, v14);
+const fHi = (a, b, rl) => ((((a >>> 0) + 0.5) * 4.6566128730773926e-10) * ((b >>> 0) + 0.5) - (rl ^ -2147483648) * 2.3283064365386963e-10) | 0;
+// prettier-ignore
+function P(s, d) {
+    // No-op for valid offsets (s <= 480, d <= 540), lets the JIT drop overflow/bounds checks.
+    s &= 0x1ff;
+    d &= 0x3ff;
+    let rl = 0, xl = 0, xh = 0;
+    let V00l = A2_BUF[s], V00h = A2_BUF[s + 1];
+    let V01l = A2_BUF[s + 2], V01h = A2_BUF[s + 3];
+    let V02l = A2_BUF[s + 4], V02h = A2_BUF[s + 5];
+    let V03l = A2_BUF[s + 6], V03h = A2_BUF[s + 7];
+    let V04l = A2_BUF[s + 8], V04h = A2_BUF[s + 9];
+    let V05l = A2_BUF[s + 10], V05h = A2_BUF[s + 11];
+    let V06l = A2_BUF[s + 12], V06h = A2_BUF[s + 13];
+    let V07l = A2_BUF[s + 14], V07h = A2_BUF[s + 15];
+    let V08l = A2_BUF[s + 16], V08h = A2_BUF[s + 17];
+    let V09l = A2_BUF[s + 18], V09h = A2_BUF[s + 19];
+    let V10l = A2_BUF[s + 20], V10h = A2_BUF[s + 21];
+    let V11l = A2_BUF[s + 22], V11h = A2_BUF[s + 23];
+    let V12l = A2_BUF[s + 24], V12h = A2_BUF[s + 25];
+    let V13l = A2_BUF[s + 26], V13h = A2_BUF[s + 27];
+    let V14l = A2_BUF[s + 28], V14h = A2_BUF[s + 29];
+    let V15l = A2_BUF[s + 30], V15h = A2_BUF[s + 31];
+    // r = 0: G(0, 4, 8, 12), G(1, 5, 9, 13), G(2, 6, 10, 14), G(3, 7, 11, 15), four chains
+    // interleaved; rows 1..3 then rotate left by 1..3 so r = 1 computes the diagonals.
+    for (let r = 0;; r++) {
+        // step 1: A += B + 2*AlBl; D = rotr64(D^A, 32) - all 4 chains
+        rl = (((V00l + V04l) | 0) + (Math.imul(V00l, V04l) << 1)) | 0;
+        V00h = (((V00h + V04h) | 0) + fHi(V00l, V04l, rl)) | 0;
+        V00l = rl;
+        xh = V12h ^ V00h;
+        V12h = V12l ^ V00l;
+        V12l = xh;
+        rl = (((V01l + V05l) | 0) + (Math.imul(V01l, V05l) << 1)) | 0;
+        V01h = (((V01h + V05h) | 0) + fHi(V01l, V05l, rl)) | 0;
+        V01l = rl;
+        xh = V13h ^ V01h;
+        V13h = V13l ^ V01l;
+        V13l = xh;
+        rl = (((V02l + V06l) | 0) + (Math.imul(V02l, V06l) << 1)) | 0;
+        V02h = (((V02h + V06h) | 0) + fHi(V02l, V06l, rl)) | 0;
+        V02l = rl;
+        xh = V14h ^ V02h;
+        V14h = V14l ^ V02l;
+        V14l = xh;
+        rl = (((V03l + V07l) | 0) + (Math.imul(V03l, V07l) << 1)) | 0;
+        V03h = (((V03h + V07h) | 0) + fHi(V03l, V07l, rl)) | 0;
+        V03l = rl;
+        xh = V15h ^ V03h;
+        V15h = V15l ^ V03l;
+        V15l = xh;
+        // step 2: C += D + 2*ClDl; B = rotr64(B^C, 24) - all 4 chains
+        rl = (((V08l + V12l) | 0) + (Math.imul(V08l, V12l) << 1)) | 0;
+        V08h = (((V08h + V12h) | 0) + fHi(V08l, V12l, rl)) | 0;
+        V08l = rl;
+        xh = V04h ^ V08h;
+        xl = V04l ^ V08l;
+        V04h = (xh >>> 24) | (xl << 8);
+        V04l = (xh << 8) | (xl >>> 24);
+        rl = (((V09l + V13l) | 0) + (Math.imul(V09l, V13l) << 1)) | 0;
+        V09h = (((V09h + V13h) | 0) + fHi(V09l, V13l, rl)) | 0;
+        V09l = rl;
+        xh = V05h ^ V09h;
+        xl = V05l ^ V09l;
+        V05h = (xh >>> 24) | (xl << 8);
+        V05l = (xh << 8) | (xl >>> 24);
+        rl = (((V10l + V14l) | 0) + (Math.imul(V10l, V14l) << 1)) | 0;
+        V10h = (((V10h + V14h) | 0) + fHi(V10l, V14l, rl)) | 0;
+        V10l = rl;
+        xh = V06h ^ V10h;
+        xl = V06l ^ V10l;
+        V06h = (xh >>> 24) | (xl << 8);
+        V06l = (xh << 8) | (xl >>> 24);
+        rl = (((V11l + V15l) | 0) + (Math.imul(V11l, V15l) << 1)) | 0;
+        V11h = (((V11h + V15h) | 0) + fHi(V11l, V15l, rl)) | 0;
+        V11l = rl;
+        xh = V07h ^ V11h;
+        xl = V07l ^ V11l;
+        V07h = (xh >>> 24) | (xl << 8);
+        V07l = (xh << 8) | (xl >>> 24);
+        // step 3: A += B + 2*AlBl; D = rotr64(D^A, 16) - all 4 chains
+        rl = (((V00l + V04l) | 0) + (Math.imul(V00l, V04l) << 1)) | 0;
+        V00h = (((V00h + V04h) | 0) + fHi(V00l, V04l, rl)) | 0;
+        V00l = rl;
+        xh = V12h ^ V00h;
+        xl = V12l ^ V00l;
+        V12h = (xh >>> 16) | (xl << 16);
+        V12l = (xh << 16) | (xl >>> 16);
+        rl = (((V01l + V05l) | 0) + (Math.imul(V01l, V05l) << 1)) | 0;
+        V01h = (((V01h + V05h) | 0) + fHi(V01l, V05l, rl)) | 0;
+        V01l = rl;
+        xh = V13h ^ V01h;
+        xl = V13l ^ V01l;
+        V13h = (xh >>> 16) | (xl << 16);
+        V13l = (xh << 16) | (xl >>> 16);
+        rl = (((V02l + V06l) | 0) + (Math.imul(V02l, V06l) << 1)) | 0;
+        V02h = (((V02h + V06h) | 0) + fHi(V02l, V06l, rl)) | 0;
+        V02l = rl;
+        xh = V14h ^ V02h;
+        xl = V14l ^ V02l;
+        V14h = (xh >>> 16) | (xl << 16);
+        V14l = (xh << 16) | (xl >>> 16);
+        rl = (((V03l + V07l) | 0) + (Math.imul(V03l, V07l) << 1)) | 0;
+        V03h = (((V03h + V07h) | 0) + fHi(V03l, V07l, rl)) | 0;
+        V03l = rl;
+        xh = V15h ^ V03h;
+        xl = V15l ^ V03l;
+        V15h = (xh >>> 16) | (xl << 16);
+        V15l = (xh << 16) | (xl >>> 16);
+        // step 4: C += D + 2*ClDl; B = rotr64(B^C, 63) - all 4 chains
+        rl = (((V08l + V12l) | 0) + (Math.imul(V08l, V12l) << 1)) | 0;
+        V08h = (((V08h + V12h) | 0) + fHi(V08l, V12l, rl)) | 0;
+        V08l = rl;
+        xh = V04h ^ V08h;
+        xl = V04l ^ V08l;
+        V04h = (xh << 1) | (xl >>> 31);
+        V04l = (xh >>> 31) | (xl << 1);
+        rl = (((V09l + V13l) | 0) + (Math.imul(V09l, V13l) << 1)) | 0;
+        V09h = (((V09h + V13h) | 0) + fHi(V09l, V13l, rl)) | 0;
+        V09l = rl;
+        xh = V05h ^ V09h;
+        xl = V05l ^ V09l;
+        V05h = (xh << 1) | (xl >>> 31);
+        V05l = (xh >>> 31) | (xl << 1);
+        rl = (((V10l + V14l) | 0) + (Math.imul(V10l, V14l) << 1)) | 0;
+        V10h = (((V10h + V14h) | 0) + fHi(V10l, V14l, rl)) | 0;
+        V10l = rl;
+        xh = V06h ^ V10h;
+        xl = V06l ^ V10l;
+        V06h = (xh << 1) | (xl >>> 31);
+        V06l = (xh >>> 31) | (xl << 1);
+        rl = (((V11l + V15l) | 0) + (Math.imul(V11l, V15l) << 1)) | 0;
+        V11h = (((V11h + V15h) | 0) + fHi(V11l, V15l, rl)) | 0;
+        V11l = rl;
+        xh = V07h ^ V11h;
+        xl = V07l ^ V11l;
+        V07h = (xh << 1) | (xl >>> 31);
+        V07l = (xh >>> 31) | (xl << 1);
+        if (r)
+            break;
+        // rows 1..3: rotate left by 1, 2, 3 slots
+        xl = V04l;
+        V04l = V05l;
+        V05l = V06l;
+        V06l = V07l;
+        V07l = xl;
+        xh = V04h;
+        V04h = V05h;
+        V05h = V06h;
+        V06h = V07h;
+        V07h = xh;
+        xl = V08l;
+        V08l = V10l;
+        V10l = xl;
+        xl = V09l;
+        V09l = V11l;
+        V11l = xl;
+        xh = V08h;
+        V08h = V10h;
+        V10h = xh;
+        xh = V09h;
+        V09h = V11h;
+        V11h = xh;
+        xl = V15l;
+        V15l = V14l;
+        V14l = V13l;
+        V13l = V12l;
+        V12l = xl;
+        xh = V15h;
+        V15h = V14h;
+        V14h = V13h;
+        V13h = V12h;
+        V12h = xh;
+    }
+    // Row r sits rotated left by r slots; transposed column stores undo that and transpose the
+    // 8x8 matrix of 16-byte registers in one pass.
+    A2_BUF[d] = V00l;
+    A2_BUF[d + 1] = V00h;
+    A2_BUF[d + 2] = V01l;
+    A2_BUF[d + 3] = V01h;
+    A2_BUF[d + 32] = V02l;
+    A2_BUF[d + 33] = V02h;
+    A2_BUF[d + 34] = V03l;
+    A2_BUF[d + 35] = V03h;
+    A2_BUF[d + 64] = V07l;
+    A2_BUF[d + 65] = V07h;
+    A2_BUF[d + 66] = V04l;
+    A2_BUF[d + 67] = V04h;
+    A2_BUF[d + 96] = V05l;
+    A2_BUF[d + 97] = V05h;
+    A2_BUF[d + 98] = V06l;
+    A2_BUF[d + 99] = V06h;
+    A2_BUF[d + 128] = V10l;
+    A2_BUF[d + 129] = V10h;
+    A2_BUF[d + 130] = V11l;
+    A2_BUF[d + 131] = V11h;
+    A2_BUF[d + 160] = V08l;
+    A2_BUF[d + 161] = V08h;
+    A2_BUF[d + 162] = V09l;
+    A2_BUF[d + 163] = V09h;
+    A2_BUF[d + 192] = V13l;
+    A2_BUF[d + 193] = V13h;
+    A2_BUF[d + 194] = V14l;
+    A2_BUF[d + 195] = V14h;
+    A2_BUF[d + 224] = V15l;
+    A2_BUF[d + 225] = V15h;
+    A2_BUF[d + 226] = V12l;
+    A2_BUF[d + 227] = V12h;
 }
-function block(x, xPos, yPos, outPos, needXor) {
-    // Stage R = X xor Y in the destination before permuting it. This avoids rereading both source
-    // blocks when folding R into the permuted scratch block below.
-    if (needXor) {
-        for (let i = 0; i < 256; i++) {
-            const r = x[xPos + i] ^ x[yPos + i];
-            A2_BUF[i] = r;
-            x[outPos + i] ^= r;
+// END generated Argon2 permutation
+// Computes `out ^= G(X, Y)` (`xorOut`) or `out = G(X, Y)`. All reads and writes on `x` are
+// sequential 1 KiB sweeps; `A2_BUF` holds `[R, Q^T, Z]` so outputs never collide with inputs.
+function block(x, xPos, yPos, outPos, xorOut) {
+    xPos &= 0x3fffffff;
+    yPos &= 0x3fffffff;
+    outPos &= 0x3fffffff;
+    for (let i = 0; i < 256; i += 4) {
+        A2_BUF[i] = x[xPos + i] ^ x[yPos + i];
+        A2_BUF[i + 1] = x[xPos + i + 1] ^ x[yPos + i + 1];
+        A2_BUF[i + 2] = x[xPos + i + 2] ^ x[yPos + i + 2];
+        A2_BUF[i + 3] = x[xPos + i + 3] ^ x[yPos + i + 3];
+    }
+    // Row pass: R -> Q^T (transposed), then column pass: Q^T -> Z (transposed back to row-major).
+    P(0, 256);
+    P(32, 260);
+    P(64, 264);
+    P(96, 268);
+    P(128, 272);
+    P(160, 276);
+    P(192, 280);
+    P(224, 284);
+    P(256, 512);
+    P(288, 516);
+    P(320, 520);
+    P(352, 524);
+    P(384, 528);
+    P(416, 532);
+    P(448, 536);
+    P(480, 540);
+    if (xorOut) {
+        for (let i = 0; i < 256; i += 4) {
+            x[outPos + i] ^= A2_BUF[i] ^ A2_BUF[512 + i];
+            x[outPos + i + 1] ^= A2_BUF[i + 1] ^ A2_BUF[513 + i];
+            x[outPos + i + 2] ^= A2_BUF[i + 2] ^ A2_BUF[514 + i];
+            x[outPos + i + 3] ^= A2_BUF[i + 3] ^ A2_BUF[515 + i];
         }
     }
     else {
-        for (let i = 0; i < 256; i++) {
-            const r = x[xPos + i] ^ x[yPos + i];
-            A2_BUF[i] = r;
-            x[outPos + i] = r;
+        for (let i = 0; i < 256; i += 4) {
+            x[outPos + i] = A2_BUF[i] ^ A2_BUF[512 + i];
+            x[outPos + i + 1] = A2_BUF[i + 1] ^ A2_BUF[513 + i];
+            x[outPos + i + 2] = A2_BUF[i + 2] ^ A2_BUF[514 + i];
+            x[outPos + i + 3] = A2_BUF[i + 3] ^ A2_BUF[515 + i];
         }
     }
-    // rows (8 consecutive 16-register groups)
-    for (let i = 0; i < 128; i += 16) {
-        // prettier-ignore
-        P(i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10, i + 11, i + 12, i + 13, i + 14, i + 15);
-    }
-    // columns (8 strided 16-register groups)
-    for (let i = 0; i < 16; i += 2) {
-        // prettier-ignore
-        P(i, i + 1, i + 16, i + 17, i + 32, i + 33, i + 48, i + 49, i + 64, i + 65, i + 80, i + 81, i + 96, i + 97, i + 112, i + 113);
-    }
-    // RFC 9106 step 6: passes after the first XOR the old destination block into the new G(X, Y).
-    for (let i = 0; i < 256; i++)
-        x[outPos + i] ^= A2_BUF[i];
-    clean(A2_BUF);
 }
 // Variable-Length Hash Function H'
 // Returns bytes, not words; 1024-byte block callers explicitly reinterpret with `u32(...)`.
@@ -978,30 +1328,60 @@ function Hp(A, dkLen) {
     const T8 = u8(T);
     // Argon2 H' prefixes dkLen as LE32; native Uint32Array writes would serialize as BE on s390x.
     T[0] = swap8IfBE(dkLen);
-    // Fast path
-    if (dkLen <= 64)
-        return blake2b.create({ dkLen }).update(T8).update(A8).digest();
-    const out = new Uint8Array(dkLen);
-    let V = blake2b.create({}).update(T8).update(A8).digest();
-    let pos = 0;
-    // RFC 9106 Figure 8: each intermediate `V_i` contributes only `W_i`, its first 32 bytes; only
-    // `V_{r+1}` is emitted in full at the remaining length.
-    out.set(V.subarray(0, 32));
-    pos += 32;
-    // Rest blocks
-    for (; dkLen - pos > 64; pos += 32) {
-        const Vh = blake2b.create({}).update(V);
-        Vh.digestInto(V);
-        Vh.destroy();
-        out.set(V.subarray(0, 32), pos);
+    const first = blake2b.create({ dkLen: Math.min(dkLen, 64) });
+    let V;
+    try {
+        // Fast path
+        V = first.update(T8).update(A8).digest();
     }
-    // Last block
-    out.set(blake2b(V, { dkLen: dkLen - pos }), pos);
-    clean(V, T);
-    // H' is byte-oriented; returning `u32(out)` would silently drop dkLen % 4 tail bytes.
-    return out;
+    catch (error) {
+        first.destroy();
+        throw error;
+    }
+    if (dkLen <= 64)
+        return V;
+    let out;
+    try {
+        out = new Uint8Array(dkLen);
+        // RFC 9106 Figure 8: each intermediate `V_i` contributes only `W_i`, its first 32 bytes; only
+        // `V_{r+1}` is emitted in full at the remaining length.
+        out.set(V.subarray(0, 32));
+        let pos = 32;
+        // Rest blocks. Each V_i is a fresh unkeyed BLAKE2b-512; restoring one hasher from a pristine
+        // template skips per-block construction and option validation.
+        const init = blake2b.create();
+        const Vh = blake2b.create();
+        try {
+            for (; dkLen - pos > 64; pos += 32) {
+                init._cloneInto(Vh).update(V).digestInto(V);
+                out.set(V.subarray(0, 32), pos);
+            }
+        }
+        finally {
+            Vh.destroy();
+            init.destroy();
+        }
+        // Last block
+        const last = blake2b.create({ dkLen: dkLen - pos });
+        try {
+            last.update(V).digestInto(out.subarray(pos));
+        }
+        finally {
+            last.destroy();
+        }
+        // H' is byte-oriented; returning `u32(out)` would silently drop dkLen % 4 tail bytes.
+        return out;
+    }
+    catch (error) {
+        if (out)
+            clean(out);
+        throw error;
+    }
+    finally {
+        clean(V, T);
+    }
 }
-// Used only inside argon2Blocks!
+// Used only inside argon2 / argon2Async!
 function indexAlpha(r, s, laneLen, segmentLen, index, randL, sameLane = false) {
     // RFC 9106 §3.4.2 Figures 12-13: map `J1` / `J2` into the current lane's reference area `W`.
     let area;
@@ -1018,25 +1398,31 @@ function indexAlpha(r, s, laneLen, segmentLen, index, randL, sameLane = false) {
     else
         area = laneLen - segmentLen + (index == 0 ? -1 : 0);
     const startPos = r !== 0 && s !== ARGON2_SYNC_POINTS - 1 ? (s + 1) * segmentLen : 0;
-    // Use the same exact-high recovery as G. `areaHigh` is floor(|W| * J1^2/2^32 / 2^32).
+    // Exact floor(|W| * floor(J1^2 / 2^32) / 2^32) via exact low product and `* 2^-32`.
     const randLow = Math.imul(randL, randL);
-    const randHigh = (((randL >>> 0) * (randL >>> 0) - (randLow >>> 0)) / 0x100000000 + 0.5) | 0;
+    const randHigh = ((randL * randL - (randLow >>> 0)) * 2.3283064365386963e-10 + 0.5) >>> 0;
     const areaLow = Math.imul(area, randHigh);
-    const areaHigh = (((area >>> 0) * (randHigh >>> 0) - (areaLow >>> 0)) / 0x100000000 + 0.5) | 0;
-    const rel = area - 1 - areaHigh;
-    return (startPos + rel) % laneLen;
+    const areaHigh = ((area * randHigh - (areaLow >>> 0)) * 2.3283064365386963e-10 + 0.5) | 0;
+    const pos = startPos + (area - 1 - areaHigh);
+    return pos >= laneLen ? pos - laneLen : pos;
 }
 // Exclusive `2^32` sentinel used by `isU32(...)`, not the inclusive maximum u32 value.
-const maxUint32 = Math.pow(2, 32);
-const ARGON2_DEFAULT_MEMORY = 1024 ** 2; // KiB: 1 GiB
-const ARGON2_DEFAULT_MAXMEM = ARGON2_DEFAULT_MEMORY * 1024;
+const maxUint32 = 0x100000000;
+const ARGON2_DEFAULT_MEMORY = 0x100000; // 1024 ** 2 KiB (1 GiB)
+const ARGON2_DEFAULT_MAXMEM = 0x40000000; // 1024 ** 3 B (1 GiB)
 // Validate safe JS integers in `[0, 2^32 - 1]`.
 function isU32(num) {
     return Number.isSafeInteger(num) && num >= 0 && num < maxUint32;
 }
+// prettier-ignore
+const ARGON2_KEYS = [
+    't', 'm', 'p', 'version', 'key', 'personalization', 'dkLen', 'asyncTick', 'maxmem', 'onProgress',
+];
 function argon2Opts(opts = {}) {
-    opts = checkOpts({}, opts);
-    const merged = {
+    opts = checkOpts({}, opts, 'opts', ARGON2_KEYS);
+    // Null-prototype copy: omitted `key` / `personalization` / `onProgress` are read directly
+    // from `merged` later, so they must not fall through to Object.prototype pollution.
+    const merged = Object.assign(Object.create(null), {
         t: 3,
         m: ARGON2_DEFAULT_MEMORY,
         p: 1,
@@ -1044,24 +1430,29 @@ function argon2Opts(opts = {}) {
         dkLen: 32,
         maxmem: ARGON2_DEFAULT_MAXMEM,
         asyncTick: 10,
-    };
+    });
     // Unknown keys are copied through unchanged here and later ignored unless
     // destructuring consumes them.
     for (let [k, v] of Object.entries(opts))
         if (v !== undefined)
             merged[k] = v;
     const { dkLen, p, m, t, version, onProgress, asyncTick } = merged;
+    anumber(dkLen, 'dkLen');
+    anumber(p, 'p');
+    anumber(m, 'm');
+    anumber(t, 't');
     // RFC 9106 §3.1: tag length `T` MUST be an integer number of bytes from 4 to 2^32-1.
     if (!isU32(dkLen) || dkLen < 4)
-        throw new Error('"dkLen" must be 4..');
+        throw new RangeError('"dkLen" must be 4..');
+    _checkOutputLength(dkLen, 'dkLen');
     if (!isU32(p) || p < 1 || p >= Math.pow(2, 24))
-        throw new Error('"p" must be 1..2^24');
+        throw new RangeError('"p" must be 1..2^24');
     if (!isU32(m))
-        throw new Error('"m" must be 0..2^32');
+        throw new RangeError('"m" must be 0..2^32');
     if (!isU32(t) || t < 1)
-        throw new Error('"t" (iterations) must be 1..2^32');
+        throw new RangeError('"t" (iterations) must be 1..2^32');
     if (onProgress !== undefined && typeof onProgress !== 'function')
-        throw new Error('"onProgress" must be a function');
+        throw new TypeError('"onProgress" must be a function');
     anumber(asyncTick, 'asyncTick');
     /*
     Memory size m MUST be an integer number of kibibytes from 8*p
@@ -1069,10 +1460,11 @@ function argon2Opts(opts = {}) {
     rounded down to the nearest multiple of 4*p.
     */
     if (!isU32(m) || m < 8 * p)
-        throw new Error('"m" (memory) must be at least 8*p bytes');
+        throw new RangeError('"m" (memory) must be at least 8*p bytes');
+    anumber(version, 'version');
     // Accept legacy `0x10` for compatibility even though RFC 9106 profiles standardize `0x13`.
     if (version !== 0x10 && version !== 0x13)
-        throw new Error('"version" must be 0x10 or 0x13, got ' + version);
+        throw new RangeError('"version" must be 0x10 or 0x13, got ' + version);
     return merged;
 }
 function argon2InitialHash(password, salt, type, opts) {
@@ -1091,11 +1483,11 @@ function argon2InitialHash(password, salt, type, opts) {
         const passwordBytes = rememberOwned(password, kdfInputToBytes(password, 'password'));
         const saltBytes = rememberOwned(salt, kdfInputToBytes(salt, 'salt'));
         if (!isU32(passwordBytes.length))
-            throw new Error('"password" must be less of length 1..4Gb');
+            throw new RangeError('"password" must be less of length 1..4Gb');
         // RFC 9106 §3.1 only requires S <= 2^32-1 bytes and says 16 bytes is RECOMMENDED for password
         // hashing; this library intentionally takes the stricter common >=8-byte salt path.
         if (!isU32(saltBytes.length) || saltBytes.length < 8)
-            throw new Error('"salt" must be of length 8..4Gb');
+            throw new RangeError('"salt" must be of length 8..4Gb');
         if (!Object.values(AT).includes(type))
             throw new Error('"type" was invalid');
         let { p, dkLen, m, t, version, key, personalization, maxmem, onProgress, asyncTick } = argon2Opts(opts);
@@ -1104,6 +1496,11 @@ function argon2InitialHash(password, salt, type, opts) {
         key = rememberOwned(keyInput, abytesOrZero(keyInput, 'key'));
         const personalizationInput = personalization;
         personalization = rememberOwned(personalizationInput, abytesOrZero(personalizationInput, 'personalization'));
+        // RFC 9106 §3.1: K and X are 0..2^32-1 bytes; longer values would wrap LE32(length) below.
+        if (!isU32(key.length))
+            throw new RangeError('"key" must be of length 0..4Gb');
+        if (!isU32(personalization.length))
+            throw new RangeError('"personalization" must be of length 0..4Gb');
         // H_0 = H^(64)(LE32(p) || LE32(T) || LE32(m) || LE32(t) ||
         //       LE32(v) || LE32(y) || LE32(length(P)) || P ||
         //       LE32(length(S)) || S ||  LE32(length(K)) || K ||
@@ -1137,7 +1534,8 @@ function argon2InitialHash(password, salt, type, opts) {
 }
 function argon2Init(password, salt, type, opts) {
     const { H0, p, dkLen, m, t, version, maxmem, onProgress, asyncTick } = argon2InitialHash(password, salt, type, opts);
-    // 256 u32 = 1024 (BLOCK_SIZE), fills A2_BUF on processing
+    // 256 i32 = 1024 (BLOCK_SIZE), fills A2_BUF on processing
+    let B;
     try {
         // Params
         const lanes = p;
@@ -1146,25 +1544,31 @@ function argon2Init(password, salt, type, opts) {
         //q = m' / p columns
         const laneLen = Math.floor(mP / p);
         const segmentLen = Math.floor(laneLen / ARGON2_SYNC_POINTS);
-        // `maxmem` is documented in bytes; compare against the actual 1024-byte block allocation.
         const memUsed = mP * 1024;
+        anumber(maxmem, 'maxmem');
         if (!isU32(maxmem))
-            throw new Error('"maxmem" expected <2**32, got ' + maxmem);
+            throw new RangeError('"maxmem" expected <2**32, got ' + maxmem);
         if (memUsed > maxmem)
-            throw new Error('"maxmem" limit was hit: memUsed(mP*1024)=' + memUsed + ', maxmem=' + maxmem);
-        const B = new Uint32Array(memUsed / 4);
+            throw new RangeError('"maxmem" limit was hit: memUsed(mP*1024)=' + memUsed + ', maxmem=' + maxmem);
+        if (dkLen > maxmem)
+            throw new RangeError('"maxmem" limit was hit: dkLen=' + dkLen + ', maxmem=' + maxmem);
+        B = new Int32Array(memUsed / 4);
         // Fill first blocks
         for (let l = 0; l < p; l++) {
             const i = 256 * laneLen * l;
-            // B[i][0] = H'^(1024)(H_0 || LE32(0) || LE32(i))
             H0[17] = swap8IfBE(l);
-            H0[16] = swap8IfBE(0);
-            B.set(swap32IfBE(u32(Hp(H0, 1024))), i);
-            // B[i][1] = H'^(1024)(H_0 || LE32(1) || LE32(i))
-            H0[16] = swap8IfBE(1);
-            B.set(swap32IfBE(u32(Hp(H0, 1024))), i + 256);
+            for (let j = 0; j < 2; j++) {
+                H0[16] = swap8IfBE(j);
+                const block = Hp(H0, 1024);
+                try {
+                    B.set(swap32IfBE(u32(block)), i + j * 256);
+                }
+                finally {
+                    clean(block);
+                }
+            }
         }
-        let perBlock = () => { };
+        let perBlock;
         if (onProgress) {
             // The first segment of the first pass skips two preinitialized blocks per lane.
             const totalBlock = t * ARGON2_SYNC_POINTS * p * segmentLen - 2 * p;
@@ -1180,100 +1584,97 @@ function argon2Init(password, salt, type, opts) {
         }
         return { type, mP, p, t, version, B, laneLen, lanes, segmentLen, dkLen, perBlock, asyncTick };
     }
+    catch (error) {
+        if (B)
+            clean(B);
+        throw error;
+    }
     finally {
         clean(H0);
     }
 }
 function argon2Output(B, p, laneLen, dkLen) {
     const B_final = new Uint32Array(256);
-    for (let l = 0; l < p; l++)
-        for (let j = 0; j < 256; j++)
-            B_final[j] ^= B[256 * (laneLen * l + laneLen - 1) + j];
-    // RFC 9106 steps 7-8 feed the byte string `C` into `H'^T(C)`, so normalize the xor'ed words
-    // back to spec byte order before `Hp(...)` reinterprets them as bytes.
-    const res = Hp(swap32IfBE(B_final), dkLen);
-    // Wipe both the xor scratch and the full working matrix once final digest bytes exist.
-    // JS cleanup is still only best-effort, but this local buffer is no longer needed here.
-    clean(B, B_final);
-    return res;
+    try {
+        for (let l = 0; l < p; l++)
+            for (let j = 0; j < 256; j++)
+                B_final[j] ^= B[256 * (laneLen * l + laneLen - 1) + j];
+        // RFC 9106 feeds the final XOR block into H' in little-endian byte order.
+        return Hp(swap32IfBE(B_final), dkLen);
+    }
+    finally {
+        clean(B_final);
+    }
 }
-/**
- * Fills every Argon2 block for all passes / slices / lanes, yielding once per
- * processed block so callers control pacing: the sync driver just drains the
- * generator, while the async driver awaits `nextTick()` between time slices.
- */
-function* argon2Blocks(ctx, address) {
-    const { type, mP, p, t, version, B, laneLen, lanes, segmentLen, perBlock } = ctx;
-    // [address, input, zero_block] format so we can pass single U32 to block function
-    address[256 + 6] = mP;
-    address[256 + 8] = t;
-    address[256 + 10] = type;
-    for (let r = 0; r < t; r++) {
-        // RFC 9106 step 6 applies the XOR-on-later-passes rule only for version `0x13`; legacy
-        // `0x10` keeps the older overwrite behavior used by the v16 test vectors.
-        const needXor = r !== 0 && version === 0x13;
-        address[256 + 0] = r;
-        for (let s = 0; s < ARGON2_SYNC_POINTS; s++) {
-            address[256 + 4] = s;
-            // RFC 9106 §3.4.1.3: Argon2id uses Argon2i's data-independent `J1` / `J2` generation only
-            // in pass 0, slices 0 and 1; Argon2i uses it in every segment.
-            const dataIndependent = type == AT.Argon2i || (type == AT.Argon2id && r === 0 && s < 2);
-            for (let l = 0; l < p; l++) {
-                address[256 + 2] = l;
-                address[256 + 12] = 0;
-                let startPos = 0;
-                if (r === 0 && s === 0) {
-                    startPos = 2;
-                    if (dataIndependent) {
-                        address[256 + 12]++;
-                        block(address, 256, 2 * 256, 0, false);
-                        block(address, 0, 2 * 256, 0, false);
-                    }
-                }
-                // current block position
-                let offset = l * laneLen + s * segmentLen + startPos;
-                for (let index = startPos; index < segmentLen; index++, offset++) {
-                    perBlock();
-                    // Previous block position: wraps to the lane's last block only at lane start,
-                    // which can happen here only for the first block of slice 0 on passes > 0.
-                    const prev = offset % laneLen ? offset - 1 : offset + laneLen - 1;
-                    let randL, randH;
-                    if (dataIndependent) {
-                        let i128 = index % 128;
-                        // RFC 9106 §3.4.1.2: each 1024-byte address block yields 128 `(J1, J2)` pairs, so
-                        // regenerate it whenever the segment index crosses a multiple of 128.
-                        if (i128 === 0) {
+function argon2(type, password, salt, opts) {
+    // [address, input, zero_block, tmp] format so a single Int32Array feeds `block()`.
+    const address = new Int32Array(4 * 256);
+    const ctx = argon2Init(password, salt, type, opts);
+    const { mP, p, t, version, B, laneLen, lanes, segmentLen, perBlock } = ctx;
+    try {
+        address[256 + 6] = mP;
+        address[256 + 8] = t;
+        address[256 + 10] = type;
+        for (let r = 0; r < t; r++) {
+            // RFC 9106 step 6 XORs onto prior passes only for version `0x13`; pass 0 and `0x10` write.
+            const xorOut = r > 0 && version === 0x13;
+            address[256 + 0] = r;
+            for (let s = 0; s < ARGON2_SYNC_POINTS; s++) {
+                address[256 + 4] = s;
+                // RFC 9106 §3.4.1.3: Argon2id uses data-independent addressing only in pass 0, slices 0-1.
+                const dataIndependent = type == AT.Argon2i || (type == AT.Argon2id && r === 0 && s < 2);
+                for (let l = 0; l < p; l++) {
+                    address[256 + 2] = l;
+                    address[256 + 12] = 0;
+                    let startPos = 0;
+                    if (r === 0 && s === 0) {
+                        startPos = 2;
+                        if (dataIndependent) {
                             address[256 + 12]++;
-                            block(address, 256, 2 * 256, 0, false);
-                            block(address, 0, 2 * 256, 0, false);
+                            block(address, 256, 2 * 256, 3 * 256, false);
+                            block(address, 3 * 256, 2 * 256, 0, false);
                         }
-                        randL = address[2 * i128];
-                        randH = address[2 * i128 + 1];
                     }
-                    else {
-                        const T = 256 * prev;
-                        randL = B[T];
-                        randH = B[T + 1];
+                    const laneStart = l * laneLen;
+                    const laneEnd = laneStart + laneLen - 1;
+                    let offset = laneStart + s * segmentLen + startPos;
+                    let prev = offset === laneStart ? laneEnd : offset - 1;
+                    for (let index = startPos; index < segmentLen; index++, offset++) {
+                        if (perBlock) {
+                            clean(A2_BUF);
+                            perBlock();
+                        }
+                        let randL, randH;
+                        if (dataIndependent) {
+                            const i128 = index & 127;
+                            // RFC 9106 §3.4.1.2: regenerate the 128-(J1, J2) address block every 128 blocks.
+                            if (i128 === 0) {
+                                address[256 + 12]++;
+                                block(address, 256, 2 * 256, 3 * 256, false);
+                                block(address, 3 * 256, 2 * 256, 0, false);
+                            }
+                            randL = address[2 * i128] >>> 0;
+                            randH = address[2 * i128 + 1] >>> 0;
+                        }
+                        else {
+                            const T = 256 * prev;
+                            randL = B[T] >>> 0;
+                            randH = B[T + 1] >>> 0;
+                        }
+                        const refLane = r === 0 && s === 0 ? l : lanes === 1 ? 0 : randH % lanes;
+                        const refPos = indexAlpha(r, s, laneLen, segmentLen, index, randL, refLane === l);
+                        const refBlock = laneLen * refLane + refPos;
+                        block(B, 256 * prev, 256 * refBlock, offset * 256, xorOut);
+                        prev = offset;
                     }
-                    // Address-block path selects `J1` / `J2`, then maps them to the reference
-                    // lane/block per RFC 9106 §3.4.
-                    const refLane = r === 0 && s === 0 ? l : randH % lanes;
-                    const refPos = indexAlpha(r, s, laneLen, segmentLen, index, randL, refLane == l);
-                    const refBlock = laneLen * refLane + refPos;
-                    // B[i][j] = G(B[i][j-1], B[l][z])
-                    block(B, 256 * prev, 256 * refBlock, offset * 256, needXor);
-                    yield;
                 }
             }
         }
+        return argon2Output(B, p, laneLen, ctx.dkLen);
     }
-    clean(address);
-}
-function argon2(type, password, salt, opts) {
-    const ctx = argon2Init(password, salt, type, opts);
-    const blocks = argon2Blocks(ctx, new Uint32Array(3 * 256));
-    while (!blocks.next().done) { }
-    return argon2Output(ctx.B, ctx.p, ctx.laneLen, ctx.dkLen);
+    finally {
+        clean(A2_BUF, address, B);
+    }
 }
 /**
  * Argon2id, combining i+d, the most popular version from RFC 9106.
@@ -1281,7 +1682,8 @@ function argon2(type, password, salt, opts) {
  * @param salt - unique salt value
  * @param opts - Argon2 cost and optional tuning parameters. See {@link ArgonOpts}.
  * @returns Derived key bytes.
- * @throws If the Argon2 input or cost parameters are invalid. {@link Error}
+ * @throws On wrong argument types. {@link TypeError}
+ * @throws On wrong argument ranges or values. {@link RangeError}
  * @example
  * Derive a key with Argon2id.
  * ```ts
@@ -1290,23 +1692,79 @@ function argon2(type, password, salt, opts) {
  */
 const argon2id$1 = (password, salt, opts = {}) => argon2(AT.Argon2id, password, salt, opts);
 async function argon2Async(type, password, salt, opts) {
+    const address = new Int32Array(4 * 256);
     const ctx = argon2Init(password, salt, type, opts);
-    // Keep the generator-local address block reachable so an aborted scheduler yield can wipe it.
-    const address = new Uint32Array(3 * 256);
-    const blocks = argon2Blocks(ctx, address);
-    const abort = () => clean(address, ctx.B);
-    let ts = Date.now();
-    while (!blocks.next().done) {
-        // Date.now() is not monotonic. If the clock goes backwards,
-        // still yield control.
-        const diff = Date.now() - ts;
-        if (diff >= 0 && diff < ctx.asyncTick)
-            continue;
-        await nextTick(abort);
-        // Scheduler delay is outside the synchronous work budget.
-        ts = Date.now();
+    const { mP, p, t, version, B, laneLen, lanes, segmentLen, perBlock, asyncTick } = ctx;
+    try {
+        address[256 + 6] = mP;
+        address[256 + 8] = t;
+        address[256 + 10] = type;
+        let ts = Date.now();
+        for (let r = 0; r < t; r++) {
+            const xorOut = r > 0 && version === 0x13;
+            address[256 + 0] = r;
+            for (let s = 0; s < ARGON2_SYNC_POINTS; s++) {
+                address[256 + 4] = s;
+                const dataIndependent = type == AT.Argon2i || (type == AT.Argon2id && r === 0 && s < 2);
+                for (let l = 0; l < p; l++) {
+                    address[256 + 2] = l;
+                    address[256 + 12] = 0;
+                    let startPos = 0;
+                    if (r === 0 && s === 0) {
+                        startPos = 2;
+                        if (dataIndependent) {
+                            address[256 + 12]++;
+                            block(address, 256, 2 * 256, 3 * 256, false);
+                            block(address, 3 * 256, 2 * 256, 0, false);
+                        }
+                    }
+                    const laneStart = l * laneLen;
+                    const laneEnd = laneStart + laneLen - 1;
+                    let offset = laneStart + s * segmentLen + startPos;
+                    let prev = offset === laneStart ? laneEnd : offset - 1;
+                    for (let index = startPos; index < segmentLen; index++, offset++) {
+                        if (perBlock) {
+                            clean(A2_BUF);
+                            perBlock();
+                        }
+                        let randL, randH;
+                        if (dataIndependent) {
+                            const i128 = index & 127;
+                            if (i128 === 0) {
+                                address[256 + 12]++;
+                                block(address, 256, 2 * 256, 3 * 256, false);
+                                block(address, 3 * 256, 2 * 256, 0, false);
+                            }
+                            randL = address[2 * i128] >>> 0;
+                            randH = address[2 * i128 + 1] >>> 0;
+                        }
+                        else {
+                            const T = 256 * prev;
+                            randL = B[T] >>> 0;
+                            randH = B[T + 1] >>> 0;
+                        }
+                        const refLane = r === 0 && s === 0 ? l : lanes === 1 ? 0 : randH % lanes;
+                        const refPos = indexAlpha(r, s, laneLen, segmentLen, index, randL, refLane === l);
+                        const refBlock = laneLen * refLane + refPos;
+                        block(B, 256 * prev, 256 * refBlock, offset * 256, xorOut);
+                        prev = offset;
+                        // Yield if the clock goes backwards or the work budget has elapsed.
+                        const diff = Date.now() - ts;
+                        if (diff >= 0 && diff < asyncTick)
+                            continue;
+                        clean(A2_BUF);
+                        await nextTick();
+                        // Scheduler delay is outside the synchronous work budget.
+                        ts = Date.now();
+                    }
+                }
+            }
+        }
+        return argon2Output(B, p, laneLen, ctx.dkLen);
     }
-    return argon2Output(ctx.B, ctx.p, ctx.laneLen, ctx.dkLen);
+    finally {
+        clean(A2_BUF, address, B);
+    }
 }
 /**
  * Argon2id async, combining i+d, the most popular version from RFC 9106.
@@ -1314,7 +1772,8 @@ async function argon2Async(type, password, salt, opts) {
  * @param salt - unique salt value
  * @param opts - Argon2 cost and optional tuning parameters. See {@link ArgonOpts}.
  * @returns Promise resolving to derived key bytes.
- * @throws If the Argon2 input or cost parameters are invalid. {@link Error}
+ * @throws On wrong argument types. {@link TypeError}
+ * @throws On wrong argument ranges or values. {@link RangeError}
  * @example
  * Derive a key with Argon2id asynchronously.
  * ```ts

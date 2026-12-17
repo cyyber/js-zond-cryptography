@@ -125,12 +125,19 @@ function bytesToHex(bytes) {
     // @ts-ignore
     if (hasHexBuiltin)
         return bytes.toHex();
-    // pre-caching improves the speed 6x
+    // `hex += hexes[byte]` per byte would keep millions of tiny string pieces alive for large
+    // inputs. Joining 4096 bytes at a time adds one flat string per batch instead.
+    // for-of (not an index loop) throws TypeError on detached buffers instead of returning ''.
+    const batch = [];
     let hex = '';
-    for (let i = 0; i < bytes.length; i++) {
-        hex += hexes[bytes[i]];
+    for (const byte of bytes) {
+        batch.push(hexes[byte]);
+        if (batch.length === 4096) {
+            hex += batch.join('');
+            batch.length = 0;
+        }
     }
-    return hex;
+    return hex + batch.join('');
 }
 // Strict ASCII nibble parser: non-ASCII hex lookalikes are rejected as undefined.
 // ASCII codes: '0'..'9' = 48..57, 'A'..'F' = 65..70, 'a'..'f' = 97..102.
