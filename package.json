@@ -1,6 +1,6 @@
 {
   "name": "@theqrl/qrl-cryptography",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "All the cryptographic primitives used in QRL",
   "repository": {
     "type": "git",

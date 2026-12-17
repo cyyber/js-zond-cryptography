@@ -1,3 +1,9 @@
+## [0.3.4](https://github.com/theQRL/js-qrl-cryptography/compare/v0.3.3...v0.3.4) (2026-12-17)
+
+### Bug Fixes
+
+* update vendored @noble/hashes to 2.5.0 ([1c302a0](https://github.com/theQRL/js-qrl-cryptography/commit/1c302a078dc911cf2414ea76052bfc38f59c2736))
+
 ## [0.3.3](https://github.com/theQRL/js-qrl-cryptography/compare/v0.3.2...v0.3.3) (2026-09-17)
 
 ### Bug Fixes
