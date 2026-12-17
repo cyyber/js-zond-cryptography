@@ -48,7 +48,7 @@ Conventional commits choreograph semantic-release: `fix:` → patch, `feat:` →
 | actionlint engine | `actionlint.yml` `with: version:` | explicit version — the action defaults to `latest` |
 | SSH host keys | `release.yml` known_hosts | GitHub's published keys (api.github.com/meta), pinned — never run-time `ssh-keyscan` |
 | Vendored `@noble/hashes` | `dist/cjs` (committed) | frozen at build time; patch playbook in SECURITY.md |
-| npm (audit overrides) | `overrides.npm` | pinned to clear bundled-dep advisories; re-evaluate at each Dependabot pass |
+| npm's bundled dependencies | `package-lock.json` | monitor npm releases; bundled copies are not replaced by overrides |
 
 ## Before you push
 

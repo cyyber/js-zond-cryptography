@@ -155,7 +155,11 @@ try {
   const packOut = run('npm', ['pack', '--json', '--pack-destination', tmp], {
     cwd: repoRoot,
   });
-  const tarball = path.join(tmp, JSON.parse(packOut)[0].filename);
+  const packResult = JSON.parse(packOut);
+  // npm 12 returns an object keyed by package name; npm 11 returns an array.
+  const packed = Array.isArray(packResult) ? packResult[0] : Object.values(packResult)[0];
+  if (!packed?.filename) throw new Error('npm pack did not return a tarball filename');
+  const tarball = path.join(tmp, packed.filename);
 
   const consumer = path.join(tmp, 'consumer');
   fs.mkdirSync(consumer);
