@@ -15,6 +15,11 @@ updates:
         exclude-patterns:
           - "@noble/*"
           - "@theqrl/*"
+      dev-security-updates:
+        applies-to: security-updates
+        dependency-type: development
+        patterns:
+          - "*"
     ignore:
       # c8 12's experimental Monocart integration requires monocart-coverage-reports ^2.
       # Allow major updates once c8 supports the new reporter version.
