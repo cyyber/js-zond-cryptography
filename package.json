@@ -127,7 +127,7 @@
   },
   "dependencies": {
     "@noble/hashes": "2.5.1",
-    "@theqrl/mldsa87": "2.2.0"
+    "@theqrl/mldsa87": "2.2.1"
   },
   "browser": {
     "crypto": false
